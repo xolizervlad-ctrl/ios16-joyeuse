@@ -1,0 +1,50 @@
+# Joyeuse first-boot test (Redmi Note 9 Pro Global)
+
+Goal of this test: the kernel starts and draws text on your screen. No iOS root
+image, no touch, no buttons. Nothing is flashed to boot partitions (`fastboot boot` runs from RAM).
+Use the repo README for the exact commands; this file lists only what differs for joyeuse.
+
+## Why no code changes yet
+Checked against your phone's live device tree: GIC (0x17a00000 / 0x17a60000), CPU MPIDRs
+(0x000 to 0x700), UFS (0x1d84000), framebuffer (0x9c000000, 1080x2400) and the upper RAM bank
+(0x100000000) all match what the repo hardcodes. The shim is position independent and has no
+device check. So the first test uses the repo unmodified.
+
+## What differs from the README
+
+1. **Use your own boot.img.** build.sh packs the shim with `--dtb ../dtb/boot_unpacked/dtb`,
+   the DTB from the phone's own boot image. Pull it from your phone (cmd.exe, not PowerShell):
+
+       adb root
+       cmd /c "adb exec-out dd if=/dev/block/by-name/boot bs=4M > boot.img"
+
+   Then on Linux: `python3 tools/unpack_bootv2.py boot.img dtb/boot_unpacked`
+   and send me `dtb/boot_unpacked/header.txt`. build.sh hardcodes sweet's offsets
+   (kernel 0x8000, ramdisk 0x1000000, dtb 0x1f00000, tags 0x100, page 4096, header v2).
+   If joyeuse's header differs, we change build.sh to match before building.
+   (The unpack tool only supports boot header v0 to v2.)
+
+2. **Skip step 2 of the README (iOS root image) for now,** and skip `fastboot flash userdata`.
+   You still need the iPhone X device tree (`d22ap.adt`) that mkadt.py reads: README step 2, last part.
+
+3. **Boot args for the first test** (replace the README cmdline in the mkpayload step):
+
+       debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress rd=ufsroot0 sweettouch=0 sweetkeys=0 wdt=-1
+
+   `sweetfb_noconsole=1` is removed on purpose, so the console text is visible. `cpus=1` is the safe fallback.
+
+4. **Linux is required** for the shim and ADT steps (aarch64-linux-gnu-gcc, mkbootimg, python3, cpio).
+   A live USB or VM is fine for this test. The kernel itself builds on GitHub's macOS runner
+   (Actions tab > xnu > Run workflow, defaults), then download the `xnu-kernel` artifact.
+
+## Run it
+    fastboot boot shim/out/shim-boot.img
+
+Expected: text on screen, then a stop or panic when it cannot mount a root. That counts as success
+for this milestone. Hold Power + Volume Down to get back to fastboot.
+
+## Notes
+- The kernel keeps a 4 MiB log ring at the end of `userdata`. That can damage LineageOS's data
+  partition. If LineageOS then fails to boot, format data in recovery.
+- Only `fastboot boot` is used. Do not flash anything else.
+- Send me a photo of the screen, or the log (tools/sweet-log-pull.sh from a recovery), if it does not get that far.

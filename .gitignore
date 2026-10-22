@@ -1,0 +1,18 @@
+# device dumps: persist/modemst/fsg hold IMEI + calibration; live DT holds the serial
+backup/
+dtb/
+recovery/
+# third-party/Apple sources fetched for reading
+research/
+shim/out/
+xnu/out/
+xnu/out-*/
+__pycache__/
+# joyeuse: never commit your own dumps
+boot.img
+*.img
+*.simg
+joyeuse_backup_*/
+joyeuse_info.txt
+*.dtb
+*.ipsw

@@ -1281,6 +1281,15 @@
 +		    s->memory == NULL || last > s->memory->getLength()) {
 +			src = 0;
 +		}
++		static uint32_t sweet_fb_copydiag_count;
++		if (sweet_fb_copydiag_count < 16) {
++			sweet_fb_copydiag_count++;
++			IOLog("SWEET FB: COPYDIAG id %u src %p bpe %u rect %d,%d %dx%d dst %d,%d last %llu len %llu copy %u\n",
++			    id, (void *)src, bpe, sx, sy, w, h, dx, dy,
++			    (unsigned long long)last,
++			    (unsigned long long)(s->memory ? s->memory->getLength() : 0),
++			    (src != 0 && bpe == 4));
++		}
 +		if (src != 0 && bpe == 4) {
 +			for (int32_t y = 0; y < h; y++) {
 +				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),

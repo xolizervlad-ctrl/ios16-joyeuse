@@ -1,14 +1,16 @@
-# Joyeuse first-boot test (Redmi Note 9 Pro Global)
+# Joyeuse boot and touch bring-up (Redmi Note 9 Pro Global)
 
-Goal of this test: the kernel starts and draws text on your screen. No iOS root
-image, no touch, no buttons. Nothing is flashed to boot partitions (`fastboot boot` runs from RAM).
-Use the repo README for the exact commands; this file lists only what differs for joyeuse.
+The original Joyeuse baseline test below checks kernel boot only; it does not
+test touch or buttons. The user reports that the Sweet-based port now reaches
+the lock screen on Joyeuse, but touch is not working. Nothing in these steps
+flashes a boot partition (`fastboot boot` runs from RAM). Use the repo README
+for the general commands; this file lists Joyeuse-specific details.
 
-## Why no code changes yet
+## Why the original boot baseline worked
 Checked against your phone's live device tree: GIC (0x17a00000 / 0x17a60000), CPU MPIDRs
 (0x000 to 0x700), UFS (0x1d84000), framebuffer (0x9c000000, 1080x2400) and the upper RAM bank
 (0x100000000) all match what the repo hardcodes. The shim is position independent and has no
-device check. So the first test uses the repo unmodified.
+device check. The initial kernel-only test therefore used the repo unmodified.
 
 ## What differs from the README
 
@@ -36,6 +38,20 @@ device check. So the first test uses the repo unmodified.
 4. **Linux is required** for the shim and ADT steps (aarch64-linux-gnu-gcc, mkbootimg, python3, cpio).
    A live USB or VM is fine for this test. The kernel itself builds on GitHub's macOS runner
    (Actions tab > xnu > Run workflow, defaults), then download the `xnu-kernel` artifact.
+
+## Joyeuse touch path
+
+The opt-in driver is in `xnu/patches/0082-sweet-joyeuse-focaltech-geni-spi.patch`.
+The port uses the iPhone X device tree for Apple platform identity; it does not
+describe Joyeuse's touch hardware. The touch path uses Joyeuse details from the
+phone dump and the SM6250 Linux device tree. Add `joyeusetouch=1` to the
+known-good Joyeuse boot arguments to select FocalTech over GENI SPI. The
+default remains Sweet's Goodix/I2C path.
+
+The draft now configures the SE11 SPI pins (GPIO53-56, `qup15` mux), but the
+manual GENI/GCC clock setup and L18A voltage vote are not hardware-verified.
+The driver is ready for a **kernel compile test**, not yet confirmed working;
+check its startup and SPI status logs before treating touch as functional.
 
 ## Run it
     fastboot boot shim/out/shim-boot.img

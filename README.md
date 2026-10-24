@@ -117,6 +117,8 @@ What the less obvious boot-args do:
 | `sweetfb_noconsole=1` | Stop drawing kernel text over the GUI. It still goes to the persistent log; panics are drawn |
 | `sweetfb_hz=30` | Panel refresh rate of the CPU copy |
 | `sweettouch=0`, `sweetkeys=0` | Disable the touch or button driver |
+| `joyeusetouch=1` | Select Joyeuse's FocalTech SPI touch path instead of Sweet's Goodix/I2C path |
+| `joyeusetouchdelay=45` | Joyeuse touch-driver startup delay in seconds (default 45; values above 180 use the default) |
 
 ### 4. Flash the root and boot
 

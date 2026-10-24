@@ -2,6 +2,65 @@
 
 ## Agent handoff / active work (2026-10-15, latest)
 
+### >>> UPDATE 2026-10-24: JOYEUSE TOUCH DRIVER INTAKE <<<
+
+**Observed from `joyeuse_info.txt` and its embedded live FDT:**
+- This device is `joyeuse`, not the `sweet` / SM7150 target described by this
+  repository. The Linux input device is `fts_ts` at
+  `/devices/platform/soc/a94000.spi/spi_master/spi1/spi1.0/input/input1`.
+- The FDT maps the touchscreen to the GENI SPI controller at `0xa94000`, with
+  `focaltech,fts` and `novatek,NVT-ts-spi` compatibles, 8 MHz SPI, 10 contacts,
+  1080x2400 coordinates, TLMM reset GPIO 8, IRQ GPIO 9 / interrupt 13, and
+  `touch_vddio`, `touch_lab`, and `touch_ibb` supplies.
+- The existing `sweet_touch.c` implementation is specific to Goodix over I²C
+  on SE7 and is only built under `ARM64_BOARD_CONFIG_SWEET`. It is not a
+  compatible Joyeuse driver or a safe direct transplant.
+
+**User clarification (2026-10-24):** the Sweet-based port in this checkout has
+been adapted to boot on the user's Joyeuse to the lock screen, but touch input
+does not work. The requested scope is to add the Joyeuse touch path while
+preserving the current Sweet driver. The lock-screen status is user-reported,
+not independently reproduced.
+
+**Device-tree clarification (2026-10-24):** the port uses the iPhone X device
+tree for Apple platform identity; this does not provide Joyeuse touch
+configuration. Touch wiring/protocol is taken from `joyeuse_info.txt` and the
+SM6250 Linux tree. The touchscreen vendor driver confirms 62 report-data bytes,
+the FT8756 SPI framing/CRC, and Atoll SE11 pins GPIO53-56 on TLMM mux `qup15`
+(selector 2). Patch 0082 was updated to configure those pins.
+
+**Implementation draft:** [0082-sweet-joyeuse-focaltech-geni-spi.patch](./xnu/patches/0082-sweet-joyeuse-focaltech-geni-spi.patch)
+adds an opt-in FocalTech GENI-SPI polling path, the `joyeusetouch=1` selector,
+the SE11 pinmux setup, and an L18A RPMh voltage request. Sweet's default SE7
+I2C path is retained. Report parsing/CRC and transfer framing were cross-
+checked against the public SM6250 vendor driver. The patch parses structurally
+(`git apply --numstat`), and the extracted driver previously passed an AArch64
+GCC syntax check plus temporary host-side CRC/report parser fixtures.
+
+**Not verified:** no device boot or touch test has run. SPI pinmux state,
+GENI/GCC clock programming, RPMh L18A behavior, and any additional touch
+supplies remain hardware-dependent and must be checked in logs/on-device.
+The README documents the selector. The draft is ready to attempt a kernel
+compile, but do not treat it as working until the CI build and Joyeuse test
+pass.
+
+**Build/verification blocker:** GitHub Actions was not run: GitHub CLI is not
+installed system-wide and this session has no GitHub authentication
+(`gh auth status`: not logged in). The source tree for XNU is not present
+locally, so patch application and the full kernel build remain unverified.
+The patch parses structurally, and the driver passed an AArch64 syntax-only
+check against temporary XNU API stubs, in addition to the earlier CRC/report
+parser fixtures. Changes are staged locally but not committed/pushed; Git
+author identity is not configured, so the GitHub Actions workflow cannot yet
+build this patch from the remote branch.
+
+**Build implication:** the user may now attempt the XNU workflow build with
+patch 0082. If it succeeds, generate a new payload with that kernel and repack
+the temporary boot image using the existing shim; rebuilding only the shim
+cannot add this XNU driver. Add `joyeusetouch=1` to the Joyeuse boot args when
+testing.
+Existing unrelated worktree changes remain untouched.
+
 ### >>> UPDATE 2026-10-18 (read first, then the 10-17 handoff below) <<<
 
 **STATE at end of 2026-10-18 (evening):**

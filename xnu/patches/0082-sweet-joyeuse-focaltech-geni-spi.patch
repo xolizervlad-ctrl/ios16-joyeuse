@@ -73,7 +73,7 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
  out:
 --- /dev/null
 +++ b/bsd/dev/joyeuse_touch.c
-@@ -0,0 +1,560 @@
+@@ -0,0 +1,569 @@
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +#include <sys/param.h>
 +#include <sys/systm.h>

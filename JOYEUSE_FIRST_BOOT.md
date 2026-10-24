@@ -31,7 +31,7 @@ device check. The initial kernel-only test therefore used the repo unmodified.
 
 3. **Boot args for the first test** (replace the README cmdline in the mkpayload step):
 
-       debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress rd=ufsroot0 sweettouch=0 sweetkeys=0 wdt=-1
+       debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress rd=ufsroot0 sweettouch=0 joyeusetouch=1 sweetkeys=0 wdt=-1
 
    `sweetfb_noconsole=1` is removed on purpose, so the console text is visible. `cpus=1` is the safe fallback.
 
@@ -46,12 +46,15 @@ The port uses the iPhone X device tree for Apple platform identity; it does not
 describe Joyeuse's touch hardware. The touch path uses Joyeuse details from the
 phone dump and the SM6250 Linux device tree. Add `joyeusetouch=1` to the
 known-good Joyeuse boot arguments to select FocalTech over GENI SPI. The
-default remains Sweet's Goodix/I2C path.
+default remains Sweet's Goodix/I2C path. Keep `sweettouch=0` to suppress the
+Goodix path while enabling Joyeuse with `joyeusetouch=1`.
 
-The draft now configures the SE11 SPI pins (GPIO53-56, `qup15` mux), but the
-manual GENI/GCC clock setup and L18A voltage vote are not hardware-verified.
-The driver is ready for a **kernel compile test**, not yet confirmed working;
-check its startup and SPI status logs before treating touch as functional.
+The XNU build log confirms patch 0082 applied and `joyeuse_touch.o` compiled.
+The first device log had `sweettouch=0` but omitted `joyeusetouch=1`, so the
+Joyeuse driver did not start. On the next test, confirm the boot args contain
+`joyeusetouch=1` and the log includes `JOYEUSE TOUCH: starting in ...`; then
+inspect SPI/frame errors if touch still does not work. The manual GENI/GCC
+clock setup and L18A voltage vote remain hardware-unverified.
 
 ## Run it
     fastboot boot shim/out/shim-boot.img

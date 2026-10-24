@@ -50,7 +50,7 @@ check against temporary XNU API stubs, in addition to the earlier CRC/report
 parser fixtures; the modified patch contexts have now been checked against a
 reconstruction of the earlier repository patch sequence.
 
-**Latest CI log (5_Build.txt, 2026-10-24):** patch 0082 was skipped because
+**Earlier failed CI log (2026-10-24):** patch 0082 was skipped because
 its hunks do not apply to `bsd/conf/files`, `bsd/dev/sweet_touch.c`, or
 `bsd/dev/sweet_rpmh.c`. The build therefore did not compile/include the
 Joyeuse driver. The actual XNU failure is `SweetFramebuffer.cpp`: CI reports
@@ -71,18 +71,28 @@ Patch 0082 parses with the expected 552-line new driver. This verifies
 patch-context integration, not a complete application against CI's exact
 source checkout or a kernel compile.
 
-**Local commit:** `63ffff5` (`Fix Joyeuse touch patch integration`) contains
-the corrected 0046 and 0082 patch files plus related docs. It is local and has
-not been pushed; no new XNU workflow run exists yet.
+**First Joyeuse test log (`out.txt`, 2026-10-24):** the boot args included
+`sweettouch=0` but omitted `joyeusetouch=1`, so the FocalTech driver was not
+selected. The successful `5_Build.txt` run confirms patch 0082 applied and
+`joyeuse_touch.o` compiled.
 
-Do not use any artifact from the failed run for Joyeuse testing. Push local
-commit `63ffff5`, then rerun XNU CI and confirm the log shows 0082 applied
-(not skipped) before generating a Joyeuse test image.
+**Follow-up Joyeuse test log (`out-touch.txt`, 2026-10-24):** the boot args
+now include both `sweettouch=0` and `joyeusetouch=1`, and the driver starts
+after its 45-second delay. Initialization fails at
+`JOYEUSE TOUCH: timeout waiting for clear off=0x18010 mask=0x80000000
+value=0x8000000a`, followed by `QUP wrapper clocks did not start`. It never
+reaches SE11 setup or touch reports.
 
-After a successful build that confirms 0082 applied, generate a new payload
-with that kernel and repack the temporary boot image using the existing shim;
-rebuilding only the shim cannot add this XNU driver. Add `joyeusetouch=1` to
-the Joyeuse boot args when testing.
+**Clock-map follow-up:** Xiaomi's public Atoll GCC source
+([gcc-atoll.c](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/curtana-q-oss/drivers/clk/qcom/gcc-atoll.c))
+confirms the driver targets the wrapper1 S5 source at `0x18608`, branch at
+`0x18604`, and wrapper clocks voted through `0x52008`. The old code enabled
+the M/S AHB and S5 votes but omitted wrapper core and core-2x votes (bits 19
+and 18). Patch 0082 now enables all five votes and waits for the core,
+core-2x, M-AHB, S-AHB, and S5 branch statuses. This is a source-grounded
+candidate correction, not yet confirmed on hardware. Rebuild XNU, then
+rebuild the payload/shim with the same boot args and inspect the next
+`JOYEUSE TOUCH` log; do not flash the image.
 Existing unrelated worktree changes remain untouched.
 
 ### >>> UPDATE 2026-10-18 (read first, then the 10-17 handoff below) <<<

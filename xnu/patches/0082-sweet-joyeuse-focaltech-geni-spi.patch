@@ -73,7 +73,7 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
  out:
 --- /dev/null
 +++ b/bsd/dev/joyeuse_touch.c
-@@ -0,0 +1,552 @@
+@@ -0,0 +1,556 @@
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +#include <sys/param.h>
 +#include <sys/systm.h>
@@ -97,6 +97,8 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
 +#define JT_GCC_RCG_M           0x18610u
 +#define JT_GCC_RCG_N           0x18614u
 +#define JT_GCC_RCG_D           0x18618u
++#define JT_CLK_CORE_2X         (1u << 18)
++#define JT_CLK_CORE            (1u << 19)
 +#define JT_CLK_M_AHB           (1u << 20)
 +#define JT_CLK_S_AHB           (1u << 21)
 +#define JT_CLK_SE11            (1u << 27)
@@ -250,14 +252,17 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
 +	}
 +
 +	uint32_t en = jt_read(jt.gcc, JT_GCC_EN);
-+	jt_write(jt.gcc, JT_GCC_EN, en | JT_CLK_M_AHB | JT_CLK_S_AHB | JT_CLK_SE11);
++	uint32_t clocks = JT_CLK_CORE_2X | JT_CLK_CORE | JT_CLK_M_AHB |
++	    JT_CLK_S_AHB | JT_CLK_SE11;
++	jt_write(jt.gcc, JT_GCC_EN, en | clocks);
 +	if ((jt_read(jt.gcc, JT_GCC_EN) &
-+	    (JT_CLK_M_AHB | JT_CLK_S_AHB | JT_CLK_SE11)) !=
-+	    (JT_CLK_M_AHB | JT_CLK_S_AHB | JT_CLK_SE11)) {
++	    clocks) != clocks) {
 +		printf("JOYEUSE TOUCH: GCC clock enable readback failed\n");
 +		return false;
 +	}
-+	if (!jt_wait_clear(jt.gcc, 0x1800cu, 0x80000000u) ||
++	if (!jt_wait_clear(jt.gcc, 0x18004u, 0x80000000u) ||
++	    !jt_wait_clear(jt.gcc, 0x18008u, 0x80000000u) ||
++	    !jt_wait_clear(jt.gcc, 0x1800cu, 0x80000000u) ||
 +	    !jt_wait_clear(jt.gcc, 0x18010u, 0x80000000u) ||
 +	    !jt_wait_clear(jt.gcc, 0x18604u, 0x80000000u)) {
 +		printf("JOYEUSE TOUCH: QUP wrapper clocks did not start\n");

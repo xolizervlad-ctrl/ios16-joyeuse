@@ -31,6 +31,35 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
  	if (st.started) {
 --- a/bsd/dev/sweet_rpmh.c
 +++ b/bsd/dev/sweet_rpmh.c
+@@ -101,20 +101,28 @@
+ static int
+ rh_map(void)
+ {
++	printf("SWEET RPMH: mapping RSC/TCS/cmd-db locator\n");
+ 	if (!rh_rsc) {
+ 		rh_rsc = ml_io_map(RH_RSC_PA, 0x100);
+ 	}
+ 	if (!rh_tcs) {
+ 		rh_tcs = ml_io_map(RH_TCS_PA, RH_TCS_SIZE);
+ 	}
+ 	if (!rh_dict) {
+ 		rh_dict = ml_io_map(RH_DICT_PA, 8);
+ 	}
+ 	if (!rh_rsc || !rh_tcs || !rh_dict) {
+ 		printf("SWEET RPMH: RSC/locator mapping failed\n");
+ 		return ENOMEM;
+ 	}
++	printf("SWEET RPMH: mapped RSC PA=%#x TCS PA=%#x locator PA=%#x\n",
++	    RH_RSC_PA, RH_TCS_PA, RH_DICT_PA);
++	printf("SWEET RPMH: reading RSC ID\n");
+ 	uint32_t id = rh_read(rh_rsc, 0);
++	printf("SWEET RPMH: RSC ID=%#x\n", id);
++	printf("SWEET RPMH: reading RSC solver\n");
+ 	uint32_t solver = rh_read(rh_rsc, 4);
++	printf("SWEET RPMH: RSC solver=%#x\n", solver);
++	printf("SWEET RPMH: reading RSC config\n");
+ 	uint32_t config = rh_read(rh_rsc, 0x0c);
+ 	unsigned major = (id >> 16) & 0xffu;
 @@ -222,4 +222,4 @@
 -rh_send(uint32_t address, unsigned mv)
 +rh_send(uint32_t address, unsigned mv, const char *res)

@@ -30,7 +30,7 @@ Subject: [PATCH] sweet: add staged Joyeuse SPI touch probe
  
 --- /dev/null
 +++ b/bsd/dev/sweet_touch_spi.c
-@@ -0,0 +1,628 @@
+@@ -0,0 +1,631 @@
 +/*
 + * JOYEUSE / miatoll (Redmi Note 9 Pro): FocalTech FT8756 SPI touch bring-up.
 + *
@@ -440,6 +440,7 @@ Subject: [PATCH] sweet: add staged Joyeuse SPI touch probe
 +		if (verbose) {
 +			printf("SWEET TOUCHSPI: read reg=%#x n=%u try=%u err=%d irq=%#x status=%#x\n",
 +			    reg, n, attempt, err, ts.irq_last, rx[3]);
++			ts_dump("tx", tx, total < 16u ? total : 16u);
 +			ts_dump("rx", rx, total < 16u ? total : 16u);
 +		}
 +		if (!err) {
@@ -579,10 +580,14 @@ Subject: [PATCH] sweet: add staged Joyeuse SPI touch probe
 +	ts_wait(5);
 +	/* Vendor reset: low >= 1 ms, high, then the firmware needs time to boot. */
 +	ts_gpio(ts.north, TS_PIN_RESET, 0, 3, 3, true, false);
++	printf("SWEET TOUCHSPI: reset asserted cfg=%#x io=%#x\n",
++	    ts_rd(ts.north, TS_GPIO_CFG(TS_PIN_RESET)), ts_rd(ts.north, TS_GPIO_IO(TS_PIN_RESET)));
 +	ts_wait(2);
 +	ts_gpio(ts.north, TS_PIN_RESET, 0, 3, 3, true, true);
 +	ts_wait(300);
-+	printf("SWEET TOUCHSPI: TLMM after: spi53=%#x spi54=%#x spi55=%#x spi56=%#x irq-level=%u\n",
++	printf("SWEET TOUCHSPI: TLMM after: reset=%#x/%#x irq=%#x/%#x/%u spi53=%#x spi54=%#x spi55=%#x spi56=%#x\n",
++	    ts_rd(ts.north, TS_GPIO_CFG(TS_PIN_RESET)), ts_rd(ts.north, TS_GPIO_IO(TS_PIN_RESET)),
++	    ts_rd(ts.north, TS_GPIO_CFG(TS_PIN_IRQ)), ts_rd(ts.north, TS_GPIO_IO(TS_PIN_IRQ)),
 +	    ts_rd(ts.west, TS_GPIO_CFG(53)), ts_rd(ts.west, TS_GPIO_CFG(54)),
 +	    ts_rd(ts.west, TS_GPIO_CFG(55)), ts_rd(ts.west, TS_GPIO_CFG(56)),
 +	    ts_rd(ts.north, TS_GPIO_IO(TS_PIN_IRQ)) & 1u);

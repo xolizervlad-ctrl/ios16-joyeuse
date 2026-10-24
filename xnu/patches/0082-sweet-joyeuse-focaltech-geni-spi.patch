@@ -82,9 +82,11 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
 +	printf("SWEET RPMH: %s ACTIVE vote complete (rail voltage requires hardware verification)\n", res);
  	return 0;
  }
-@@ -328,7 +328,9 @@
+@@ -328,7 +328,12 @@
  sweet_rpmh_vreg_enable(const char *res, unsigned mv)
  {
++	printf("SWEET RPMH: vreg_enable enter res=%s mv=%u\n",
++	    res ? res : "(null)", mv);
  	/* Board-specific helper: do not apply PMIC5-LDO policy to arbitrary resources. */
 -	if (!res || strcmp(res, "ldoc11") || mv < 2950 || mv > 3400) {
 -		printf("SWEET RPMH: expected ldoc11 and 2950..3400 mV\n");
@@ -94,7 +96,14 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
 +		printf("SWEET RPMH: unsupported regulator/voltage request\n");
  		return EINVAL;
  	}
-@@ -348,4 +350,4 @@
++	printf("SWEET RPMH: request accepted; acquiring lock\n");
+@@ -335,3 +340,5 @@
+ 	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++		printf("SWEET RPMH: lock busy\n");
+ 		return EBUSY;
+ 	}
++	printf("SWEET RPMH: lock acquired\n");
+@@ -348,4 +355,4 @@
  	if (!error) {
 -		error = rh_send(address, mv);
 +		error = rh_send(address, mv, res);

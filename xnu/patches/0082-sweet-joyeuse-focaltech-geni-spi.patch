@@ -89,7 +89,7 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
 +extern void sweet_hid_touch(int finger, int down, int x, int y);
 +
 +#define JT_GCC_PA             0x00100000u
-+#define JT_TLMM_PA            0x03400000u
++#define JT_TLMM_PA            0x03500000u
 +#define JT_SE_PA              0x00a94000u
 +#define JT_GCC_EN             0x52008u
 +#define JT_GCC_RCG            0x18608u

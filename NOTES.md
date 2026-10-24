@@ -93,6 +93,15 @@ core-2x, M-AHB, S-AHB, and S5 branch statuses. This is a source-grounded
 candidate correction, not yet confirmed on hardware. Rebuild XNU, then
 rebuild the payload/shim with the same boot args and inspect the next
 `JOYEUSE TOUCH` log; do not flash the image.
+
+**Build failure (`5_Build.txt`, workflow time 2026-10-24 16:37 UTC):** patch
+0082 applied, but compiling `joyeuse_touch.o` failed with
+`joyeuse_touch.c:1:2: error: unterminated conditional directive`. The
+source hunk was declared as 556 lines but contained 557, so patch application
+omitted the final `#endif`. Corrected the new-file hunk count to 557. The
+build log shows no other errors in `joyeuse_touch.c`; its other diagnostics
+are warnings. Patch parsing now reports 557 added driver lines. This
+correction still needs a fresh XNU build to verify.
 Existing unrelated worktree changes remain untouched.
 
 ### >>> UPDATE 2026-10-18 (read first, then the 10-17 handoff below) <<<

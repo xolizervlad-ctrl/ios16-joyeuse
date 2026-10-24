@@ -94,14 +94,52 @@ candidate correction, not yet confirmed on hardware. Rebuild XNU, then
 rebuild the payload/shim with the same boot args and inspect the next
 `JOYEUSE TOUCH` log; do not flash the image.
 
-**Build failure (`5_Build.txt`, workflow time 2026-10-24 16:37 UTC):** patch
-0082 applied, but compiling `joyeuse_touch.o` failed with
-`joyeuse_touch.c:1:2: error: unterminated conditional directive`. The
-source hunk was declared as 556 lines but contained 557, so patch application
-omitted the final `#endif`. Corrected the new-file hunk count to 557. The
-build log shows no other errors in `joyeuse_touch.c`; its other diagnostics
-are warnings. Patch parsing now reports 557 added driver lines. This
-correction still needs a fresh XNU build to verify.
+**Earlier XNU compile failure (`5_Build.txt`, workflow time 2026-10-24
+16:37 UTC):** patch 0082 applied, but compiling `joyeuse_touch.o` failed
+with `joyeuse_touch.c:1:2: error: unterminated conditional directive`. The
+new-file hunk was declared as 556 lines but contained 557, omitting the final
+`#endif`. Commit `4660930` corrected the hunk count.
+
+**Full workflow log (`0_build.txt`, 2026-10-24):** this is a later run
+(Actions run `40113021806`, checkout `cf34b35cd55b327e7faa32380547515e146892f0`).
+Patch 0082 applied and `joyeuse_touch.o` compiled with warnings only; no
+unterminated-conditional error occurred. The log says `done building xnu`,
+copies `out/kernel.development.sweet` (17,222,640 bytes), and creates release
+`kernel-40113021806`. The workflow was marked failed at the final
+`actions/upload-artifact` step because the GitHub Actions artifact storage
+quota was exceeded. Thus the XNU/kernel build succeeded; the artifact upload
+failed. The built kernel is available from
+https://github.com/Kdnschaut1/ios16XRN9P/releases/tag/kernel-40113021806 .
+
+**Post-build device log (`out-newtouch.txt`, 2026-10-24 18:56 local):** boot
+args include `sweettouch=0 joyeusetouch=1`, and initialization again times out
+at GCC offset `0x18010` with `0x8000000a`; no SE11 initialization or
+FocalTech frames are logged. The user confirmed this test used the new XNU
+kernel from release `kernel-40113021806`; therefore the added clock votes did
+not clear the S-AHB halt on-device.
+
+**Diagnostic update:** patch 0082 now logs the post-vote GCC enable value,
+RCG command/config values, and all five branch registers (core-2x, core,
+M-AHB, S-AHB, S5) before waiting on them. This is intended to expose whether
+the software vote and the hardware halt/status bits agree. It requires a new
+XNU build and temporary boot before any further register changes. Do not
+remove the timeout, guess a register mapping, or flash.
+
+**Atoll HWCG behavior from public Linux source:** Atoll defines the wrapper-1
+S-AHB clock with `halt_reg = hwcg_reg = 0x18010`, `hwcg_bit = 1`, and vote
+bit 21 in `0x52008`. The common Linux `clk_branch_wait()` explicitly skips
+the halt-bit check when that HWCG bit is set. The observed `0x8000000a` has
+bit 1 set along with `CLK_OFF` bit 31, so the driver's unconditional wait for
+bit 31 to clear was rejecting the documented hardware-gated idle state. Patch
+0082 now accepts that state only when HWCG bit 1 is actually set, while it
+continues checking core, core-2x, M-AHB, and S5. It logs the register snapshot
+first. This is the best source-backed correction for the observed immediate
+exit, but SPI and touch remain unverified. Source references:
+[Atoll GCC](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/curtana-q-oss/drivers/clk/qcom/gcc-atoll.c)
+and
+[QCOM branch clock operations](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/curtana-q-oss/drivers/clk/qcom/clk-branch.c).
+Next rebuild XNU and test temporarily; if startup reaches `SE11 fw=...`,
+continue diagnosing from those messages and any report/frame errors.
 Existing unrelated worktree changes remain untouched.
 
 ### >>> UPDATE 2026-10-18 (read first, then the 10-17 handoff below) <<<

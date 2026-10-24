@@ -73,7 +73,7 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
  out:
 --- /dev/null
 +++ b/bsd/dev/joyeuse_touch.c
-@@ -0,0 +1,557 @@
+@@ -0,0 +1,560 @@
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +#include <sys/param.h>
 +#include <sys/systm.h>
@@ -102,6 +102,7 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
 +#define JT_CLK_M_AHB           (1u << 20)
 +#define JT_CLK_S_AHB           (1u << 21)
 +#define JT_CLK_SE11            (1u << 27)
++#define JT_CLK_HWC_GATING      (1u << 1)
 +#define JT_GPIO_CFG(n)         ((uint32_t)(n) * 0x1000u)
 +#define JT_GPIO_IO(n)          (JT_GPIO_CFG(n) + 4u)
 +#define JT_MAX_CONTACTS        10u
@@ -260,10 +261,21 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
 +		printf("JOYEUSE TOUCH: GCC clock enable readback failed\n");
 +		return false;
 +	}
++	printf("JOYEUSE TOUCH: GCC post-vote en=%#x RCG=%#x cfg=%#x "
++	    "core2x=%#x core=%#x m-ahb=%#x s-ahb=%#x S5=%#x\n",
++	    jt_read(jt.gcc, JT_GCC_EN), jt_read(jt.gcc, JT_GCC_RCG),
++	    jt_read(jt.gcc, JT_GCC_RCG_CFG), jt_read(jt.gcc, 0x18004u),
++	    jt_read(jt.gcc, 0x18008u), jt_read(jt.gcc, 0x1800cu),
++	    jt_read(jt.gcc, 0x18010u), jt_read(jt.gcc, 0x18604u));
++	uint32_t s_ahb_status = jt_read(jt.gcc, 0x18010u);
++	if (s_ahb_status & JT_CLK_HWC_GATING) {
++		printf("JOYEUSE TOUCH: S-AHB is HW-gated; idle halt state accepted\n");
++	}
 +	if (!jt_wait_clear(jt.gcc, 0x18004u, 0x80000000u) ||
 +	    !jt_wait_clear(jt.gcc, 0x18008u, 0x80000000u) ||
 +	    !jt_wait_clear(jt.gcc, 0x1800cu, 0x80000000u) ||
-+	    !jt_wait_clear(jt.gcc, 0x18010u, 0x80000000u) ||
++	    (!(s_ahb_status & JT_CLK_HWC_GATING) &&
++	    !jt_wait_clear(jt.gcc, 0x18010u, 0x80000000u)) ||
 +	    !jt_wait_clear(jt.gcc, 0x18604u, 0x80000000u)) {
 +		printf("JOYEUSE TOUCH: QUP wrapper clocks did not start\n");
 +		return false;

@@ -572,7 +572,7 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
 +	printf("JOYEUSE TOUCH: starting in %u s (FTS SPI, 1080x2400)\n", startup);
 +	jt_delay(startup * 1000u);
 +	jt.gcc = ml_io_map(JT_GCC_PA, 0x60000u);
-+	jt.tlmm = ml_io_map(JT_TLMM_PA, 0x10000u);
++	jt.tlmm = ml_io_map(JT_TLMM_PA, 0x40000u);
 +	jt.se = ml_io_map(JT_SE_PA, 0x4000u);
 +	if (!jt.gcc || !jt.tlmm || !jt.se) {
 +		printf("JOYEUSE TOUCH: MMIO mapping failed\n");

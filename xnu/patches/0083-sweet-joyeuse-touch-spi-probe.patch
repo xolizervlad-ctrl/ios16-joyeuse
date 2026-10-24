@@ -30,7 +30,7 @@ Subject: [PATCH] sweet: add staged Joyeuse SPI touch probe
  
 --- /dev/null
 +++ b/bsd/dev/sweet_touch_spi.c
-@@ -0,0 +1,631 @@
+@@ -0,0 +1,633 @@
 +/*
 + * JOYEUSE / miatoll (Redmi Note 9 Pro): FocalTech FT8756 SPI touch bring-up.
 + *

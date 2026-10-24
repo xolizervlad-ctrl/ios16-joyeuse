@@ -40,25 +40,49 @@ GCC syntax check plus temporary host-side CRC/report parser fixtures.
 **Not verified:** no device boot or touch test has run. SPI pinmux state,
 GENI/GCC clock programming, RPMh L18A behavior, and any additional touch
 supplies remain hardware-dependent and must be checked in logs/on-device.
-The README documents the selector. The draft is ready to attempt a kernel
-compile, but do not treat it as working until the CI build and Joyeuse test
-pass.
+The README documents the selector. Do not treat the path as working until the
+patch applies, the kernel build passes, and Joyeuse touch is tested.
 
-**Build/verification blocker:** GitHub Actions was not run: GitHub CLI is not
-installed system-wide and this session has no GitHub authentication
-(`gh auth status`: not logged in). The source tree for XNU is not present
-locally, so patch application and the full kernel build remain unverified.
-The patch parses structurally, and the driver passed an AArch64 syntax-only
+**Build/verification blocker:** the source tree for XNU is not present locally,
+and no authenticated GitHub Actions run was started from this session. The
+full XNU build remains unverified. The driver passed an AArch64 syntax-only
 check against temporary XNU API stubs, in addition to the earlier CRC/report
-parser fixtures. Changes are staged locally but not committed/pushed; Git
-author identity is not configured, so the GitHub Actions workflow cannot yet
-build this patch from the remote branch.
+parser fixtures; the modified patch contexts have now been checked against a
+reconstruction of the earlier repository patch sequence.
 
-**Build implication:** the user may now attempt the XNU workflow build with
-patch 0082. If it succeeds, generate a new payload with that kernel and repack
-the temporary boot image using the existing shim; rebuilding only the shim
-cannot add this XNU driver. Add `joyeusetouch=1` to the Joyeuse boot args when
-testing.
+**Latest CI log (5_Build.txt, 2026-10-24):** patch 0082 was skipped because
+its hunks do not apply to `bsd/conf/files`, `bsd/dev/sweet_touch.c`, or
+`bsd/dev/sweet_rpmh.c`. The build therefore did not compile/include the
+Joyeuse driver. The actual XNU failure is `SweetFramebuffer.cpp`: CI reports
+an unterminated `#if` at line 41 and missing braces at EOF. The in-progress
+0046 patch adds nine diagnostic lines to the new framebuffer file without
+updating its hunk count (455); corrected the count to 464 locally, but this
+correction was subsequently staged with the 0046 patch.
+
+**Patch-rebase follow-up:** no `xnu-buildtree` artifact is needed to reproduce
+the failed contexts. Reconstructed the touched files from repository patches
+0060, 0062, 0063, and 0072. The original 0082 hunks used incorrect line
+positions, missed the `sweet_rpmh_vreg_enable` declaration and the comment in
+the RPMh helper, and omitted the `sweet_usb.c` entry added by patch 0072.
+Updated contexts/line counts and added enough neighboring context for
+`git apply`; every 0082 hunk modifying `bsd/conf/files`, `sweet_touch.c`, and
+`sweet_rpmh.c` now applies cleanly after that reconstructed patch sequence.
+Patch 0082 parses with the expected 552-line new driver. This verifies
+patch-context integration, not a complete application against CI's exact
+source checkout or a kernel compile.
+
+**Local commit:** `63ffff5` (`Fix Joyeuse touch patch integration`) contains
+the corrected 0046 and 0082 patch files plus related docs. It is local and has
+not been pushed; no new XNU workflow run exists yet.
+
+Do not use any artifact from the failed run for Joyeuse testing. Push local
+commit `63ffff5`, then rerun XNU CI and confirm the log shows 0082 applied
+(not skipped) before generating a Joyeuse test image.
+
+After a successful build that confirms 0082 applied, generate a new payload
+with that kernel and repack the temporary boot image using the existing shim;
+rebuilding only the shim cannot add this XNU driver. Add `joyeusetouch=1` to
+the Joyeuse boot args when testing.
 Existing unrelated worktree changes remain untouched.
 
 ### >>> UPDATE 2026-10-18 (read first, then the 10-17 handoff below) <<<

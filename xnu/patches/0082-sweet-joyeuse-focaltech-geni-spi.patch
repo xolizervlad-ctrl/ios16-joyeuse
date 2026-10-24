@@ -3,19 +3,21 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
 
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,4 +108,5 @@
+@@ -110,5 +110,6 @@
  bsd/dev/sweet_touch.c			standard
  bsd/dev/sweet_rpmh.c			standard
  bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
 +bsd/dev/joyeuse_touch.c			standard
  bsd/dev/mem.c				standard
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
-@@ -1,2 +1,3 @@
+@@ -21,3 +21,4 @@
+ extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
  extern void sweet_hid_touch(int finger, int down, int x, int y);
 +extern void joyeuse_touch_init(void);
  void sweet_touch_init(void);
-@@ -1,5 +1,11 @@
+@@ -639,5 +640,11 @@
  sweet_touch_init(void)
  {
 +	int joyeuse = 0;
@@ -29,28 +31,32 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
  	if (st.started) {
 --- a/bsd/dev/sweet_rpmh.c
 +++ b/bsd/dev/sweet_rpmh.c
-@@ -1,4 +1,4 @@
+@@ -222,4 +222,4 @@
 -rh_send(uint32_t address, unsigned mv)
 +rh_send(uint32_t address, unsigned mv, const char *res)
  {
  	int chosen = -1;
  	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
-@@ -1,3 +1,3 @@
+@@ -237,3 +237,3 @@
 -				printf("SWEET RPMH: conflicting inherited L11C request in TCS%u\n", t);
 +				printf("SWEET RPMH: conflicting inherited %s request in TCS%u\n", res, t);
  				return EBUSY;
  			}
-@@ -1,1 +1,1 @@
+@@ -270,4 +270,4 @@
+ 	const uint32_t offsets[3] = {0, 8, 4};
+ 	const uint32_t values[3] = {mv, 7, 1};
 -	printf("SWEET RPMH: TCS%u ACTIVE %u mV mode=7 enable=1 irq-enable=%#x\n", t, mv, irq_en);
 +	printf("SWEET RPMH: %s TCS%u ACTIVE %u mV mode=7 enable=1 irq-enable=%#x\n", res, t, mv, irq_en);
-@@ -1,3 +1,3 @@
+ 	for (unsigned c = 0; c < 3; ++c) {
+@@ -323,3 +323,3 @@
 -	printf("SWEET RPMH: L11C ACTIVE vote complete (rail voltage requires hardware verification)\n");
 +	printf("SWEET RPMH: %s ACTIVE vote complete (rail voltage requires hardware verification)\n", res);
  	return 0;
  }
-@@ -1,6 +1,8 @@
+@@ -328,7 +328,9 @@
  sweet_rpmh_vreg_enable(const char *res, unsigned mv)
  {
+ 	/* Board-specific helper: do not apply PMIC5-LDO policy to arbitrary resources. */
 -	if (!res || strcmp(res, "ldoc11") || mv < 2950 || mv > 3400) {
 -		printf("SWEET RPMH: expected ldoc11 and 2950..3400 mV\n");
 +	bool sweet_ldo = res && !strcmp(res, "ldoc11") && mv >= 2950 && mv <= 3400;
@@ -59,12 +65,15 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
 +		printf("SWEET RPMH: unsupported regulator/voltage request\n");
  		return EINVAL;
  	}
-@@ -1,1 +1,1 @@
+@@ -348,4 +350,4 @@
+ 	if (!error) {
 -		error = rh_send(address, mv);
 +		error = rh_send(address, mv, res);
+ 	}
+ out:
 --- /dev/null
 +++ b/bsd/dev/joyeuse_touch.c
-@@ -0,0 +1,547 @@
+@@ -0,0 +1,552 @@
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +#include <sys/param.h>
 +#include <sys/systm.h>

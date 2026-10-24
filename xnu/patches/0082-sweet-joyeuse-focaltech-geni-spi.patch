@@ -31,7 +31,7 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
  	if (st.started) {
 --- a/bsd/dev/sweet_rpmh.c
 +++ b/bsd/dev/sweet_rpmh.c
-@@ -101,20 +101,28 @@
+@@ -100,6 +100,7 @@
  static int
  rh_map(void)
  {
@@ -39,13 +39,7 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
  	if (!rh_rsc) {
  		rh_rsc = ml_io_map(RH_RSC_PA, 0x100);
  	}
- 	if (!rh_tcs) {
- 		rh_tcs = ml_io_map(RH_TCS_PA, RH_TCS_SIZE);
- 	}
- 	if (!rh_dict) {
- 		rh_dict = ml_io_map(RH_DICT_PA, 8);
- 	}
- 	if (!rh_rsc || !rh_tcs || !rh_dict) {
+@@ -113,8 +114,15 @@
  		printf("SWEET RPMH: RSC/locator mapping failed\n");
  		return ENOMEM;
  	}
@@ -60,29 +54,44 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
 +	printf("SWEET RPMH: reading RSC config\n");
  	uint32_t config = rh_read(rh_rsc, 0x0c);
  	unsigned major = (id >> 16) & 0xffu;
-@@ -222,4 +222,4 @@
+ 	unsigned count = (config >> (6u * RH_DRV)) & 0x3fu;
+@@ -219,7 +227,7 @@
+ }
+ 
+ static int
 -rh_send(uint32_t address, unsigned mv)
 +rh_send(uint32_t address, unsigned mv, const char *res)
  {
  	int chosen = -1;
  	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
-@@ -237,3 +237,3 @@
+@@ -234,7 +242,7 @@
+ 		for (unsigned c = 0; c < rh_ncpt; ++c) {
+ 			if ((enabled & (1u << c)) &&
+ 			    (rh_read(rh_tcs, b + RH_ADDR + c * RH_CMD_STRIDE) & ~15u) == address) {
 -				printf("SWEET RPMH: conflicting inherited L11C request in TCS%u\n", t);
 +				printf("SWEET RPMH: conflicting inherited %s request in TCS%u\n", res, t);
  				return EBUSY;
  			}
-@@ -270,4 +270,4 @@
+ 		}
+@@ -269,7 +277,7 @@
+ 	/* HPM (raw 7) is supported by this PMIC5 LDO; enable comes last. */
  	const uint32_t offsets[3] = {0, 8, 4};
  	const uint32_t values[3] = {mv, 7, 1};
 -	printf("SWEET RPMH: TCS%u ACTIVE %u mV mode=7 enable=1 irq-enable=%#x\n", t, mv, irq_en);
 +	printf("SWEET RPMH: %s TCS%u ACTIVE %u mV mode=7 enable=1 irq-enable=%#x\n", res, t, mv, irq_en);
  	for (unsigned c = 0; c < 3; ++c) {
-@@ -323,3 +323,3 @@
+ 		uint32_t cmd = b + c * RH_CMD_STRIDE;
+ 		if (!rh_sync(cmd + RH_MSGID, RH_WRITE_ACK) ||
+@@ -320,21 +328,28 @@
+ 		return EIO;
+ 	}
+ 	rh_poisoned = false;
 -	printf("SWEET RPMH: L11C ACTIVE vote complete (rail voltage requires hardware verification)\n");
 +	printf("SWEET RPMH: %s ACTIVE vote complete (rail voltage requires hardware verification)\n", res);
  	return 0;
  }
-@@ -328,7 +328,12 @@
+ 
+ int
  sweet_rpmh_vreg_enable(const char *res, unsigned mv)
  {
 +	printf("SWEET RPMH: vreg_enable enter res=%s mv=%u\n",
@@ -97,18 +106,23 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
  		return EINVAL;
  	}
 +	printf("SWEET RPMH: request accepted; acquiring lock\n");
-@@ -335,3 +340,5 @@
  	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
 +		printf("SWEET RPMH: lock busy\n");
  		return EBUSY;
  	}
 +	printf("SWEET RPMH: lock acquired\n");
-@@ -348,4 +355,4 @@
+ 	int error = EIO;
+ 	uint32_t address = 0;
+ 	if (rh_poisoned) {
+@@ -346,7 +361,7 @@
+ 		error = rh_lookup(res, &address);
+ 	}
  	if (!error) {
 -		error = rh_send(address, mv);
 +		error = rh_send(address, mv, res);
  	}
  out:
+ 	if (error) {
 --- /dev/null
 +++ b/bsd/dev/joyeuse_touch.c
 @@ -0,0 +1,569 @@

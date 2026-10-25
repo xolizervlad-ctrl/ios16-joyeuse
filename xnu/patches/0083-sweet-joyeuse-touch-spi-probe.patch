@@ -30,7 +30,7 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 SPI touch support
  
 --- /dev/null
 +++ b/bsd/dev/sweet_touch_spi.c
-@@ -0,0 +1,906 @@
+@@ -0,0 +1,910 @@
 +/*
 + * JOYEUSE / miatoll (Redmi Note 9 Pro): FocalTech FT8756 SPI touch bring-up.
 + *

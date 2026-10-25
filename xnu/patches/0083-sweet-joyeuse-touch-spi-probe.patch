@@ -30,7 +30,7 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 SPI touch support
  
 --- /dev/null
 +++ b/bsd/dev/sweet_touch_spi.c
-@@ -0,0 +1,910 @@
+@@ -0,0 +1,927 @@
 +/*
 + * JOYEUSE / miatoll (Redmi Note 9 Pro): FocalTech FT8756 SPI touch bring-up.
 + *
@@ -467,7 +467,7 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 SPI touch support
 +ts_write(uint8_t cmd, const uint8_t *data, unsigned n)
 +{
 +	uint8_t tx[80], rx[80];
-+	unsigned total = 7u + n;
++	unsigned total = 4u + (n ? 3u + n : 0u);
 +	if ((n && !data) || total > sizeof(tx)) {
 +		return EINVAL;
 +	}
@@ -499,7 +499,7 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 SPI touch support
 +#define TS_FW_APPINFO_OFFSET 0x100u
 +#define TS_FW_APP2_OFFSET    (88u * 1024u)
 +#define TS_FW_ECC_MAX        32766u
-+#define TS_FW_WRITE_CHUNK    64u
++#define TS_FW_WRITE_CHUNK    56u
 +#define TS_FW_ECC_OK         0xa5u
 +
 +static void
@@ -645,19 +645,36 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 SPI touch support
 +		ts_fw_reset_controller();
 +		return err ? err : ENODEV;
 +	}
++	printf("SWEET TOUCHSPI: firmware ROM ID confirmed %02x:%02x; uploading PRAM\n",
++	    bootid[0], bootid[1]);
 +
 +	err = ts_fw_write_region(image, app_size, 0);
++	if (err) {
++		printf("SWEET TOUCHSPI: PRAM transfer failed %d\n", err);
++	}
 +	if (!err) {
 +		err = ts_fw_ecc_check(image, app_size, 0);
++		if (err) {
++			printf("SWEET TOUCHSPI: PRAM ECC check failed %d\n", err);
++		}
 +	}
 +	if (!err) {
 +		err = ts_fw_write_region(image + app_size, dram_size, 0x00d00000u);
++		if (err) {
++			printf("SWEET TOUCHSPI: DRAM transfer failed %d\n", err);
++		}
 +	}
 +	if (!err) {
 +		err = ts_fw_ecc_check(image + app_size, dram_size, 0x00d00000u);
++		if (err) {
++			printf("SWEET TOUCHSPI: DRAM ECC check failed %d\n", err);
++		}
 +	}
 +	if (!err) {
 +		err = ts_write(0x08u, NULL, 0);
++		if (err) {
++			printf("SWEET TOUCHSPI: start-app command failed %d\n", err);
++		}
 +	}
 +	if (err) {
 +		printf("SWEET TOUCHSPI: volatile firmware load failed %d; resetting controller\n", err);

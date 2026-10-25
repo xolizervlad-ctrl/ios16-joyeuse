@@ -30,7 +30,7 @@ Subject: [PATCH] sweet: add staged Joyeuse SPI touch probe
  
 --- /dev/null
 +++ b/bsd/dev/sweet_touch_spi.c
-@@ -0,0 +1,632 @@
+@@ -0,0 +1,682 @@
 +/*
 + * JOYEUSE / miatoll (Redmi Note 9 Pro): FocalTech FT8756 SPI touch bring-up.
 + *
@@ -460,6 +460,39 @@ Subject: [PATCH] sweet: add staged Joyeuse SPI touch probe
 +	return err;
 +}
 +
++static int
++ts_write(uint8_t cmd, const uint8_t *data, unsigned n)
++{
++	uint8_t tx[80], rx[80];
++	unsigned total = 7u + n;
++	if ((n && !data) || total > sizeof(tx)) {
++		return EINVAL;
++	}
++	memset(tx, 0, sizeof(tx));
++	tx[0] = cmd;
++	tx[1] = 0x00u;
++	tx[2] = (uint8_t)(n >> 8);
++	tx[3] = (uint8_t)n;
++	if (n) {
++		memcpy(tx + 7, data, n);
++	}
++	int err = EIO;
++	for (unsigned attempt = 0; attempt < 3; ++attempt) {
++		memset(rx, 0, sizeof(rx));
++		err = ts_xfer(tx, rx, total);
++		if (!err && (rx[3] & 0xa0u) == 0) {
++			delay(150);
++			return 0;
++		}
++		err = EIO;
++		if (ts.dead) {
++			break;
++		}
++		delay(150);
++	}
++	return err;
++}
++
 +static void
 +ts_report(uint32_t mask, const int *x, const int *y)
 +{
@@ -607,6 +640,23 @@ Subject: [PATCH] sweet: add staged Joyeuse SPI touch probe
 +		ts_wait(50);
 +	}
 +	if (!ok) {
++		uint8_t bootid[2] = {0}, start2 = 0xaau;
++		int werr = ts_write(0x55u, &start2, 1u);
++		int rerr = EIO;
++		if (!werr) {
++			ts_wait(12);
++			rerr = ts_read(0x90u, bootid, sizeof(bootid), true);
++		}
++		printf("SWEET TOUCHSPI: boot-id fallback write=%d read=%d id=%02x:%02x\n",
++		    werr, rerr, bootid[0], bootid[1]);
++		/* The vendor boot-ID probe enters boot mode; reset back to normal firmware. */
++		ts_gpio(ts.north, TS_PIN_RESET, 0, 3, 3, true, false);
++		ts_wait(2);
++		ts_gpio(ts.north, TS_PIN_RESET, 0, 3, 3, true, true);
++		ts_wait(300);
++		printf("SWEET TOUCHSPI: reset after boot-ID probe cfg=%#x io=%#x\n",
++		    ts_rd(ts.north, TS_GPIO_CFG(TS_PIN_RESET)),
++		    ts_rd(ts.north, TS_GPIO_IO(TS_PIN_RESET)));
 +		printf("SWEET TOUCHSPI: FT8756 not found; stopping (see raw rx lines above)\n");
 +		goto out;
 +	}

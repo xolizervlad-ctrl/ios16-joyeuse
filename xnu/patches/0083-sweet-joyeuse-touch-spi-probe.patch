@@ -1,5 +1,5 @@
 From: Copilot <223556219+Copilot@users.noreply.github.com>
-Subject: [PATCH] sweet: add staged Joyeuse SPI touch probe
+Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 SPI touch support
 
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
@@ -30,7 +30,7 @@ Subject: [PATCH] sweet: add staged Joyeuse SPI touch probe
  
 --- /dev/null
 +++ b/bsd/dev/sweet_touch_spi.c
-@@ -0,0 +1,682 @@
+@@ -0,0 +1,906 @@
 +/*
 + * JOYEUSE / miatoll (Redmi Note 9 Pro): FocalTech FT8756 SPI touch bring-up.
 + *
@@ -44,14 +44,16 @@ Subject: [PATCH] sweet: add staged Joyeuse SPI touch probe
 + *   rx = status byte at [3] (bits 0xA0 must be clear), data at [7],
 + *        then CRC16 (init 0xFFFF, poly 0x8408 reflected), low byte first.
 + *
-+ * READ ONLY towards the touch IC: no register is ever written to it.
-+ * Hardware writes are limited to: GCC clock vote for SE11, SE11 registers,
-+ * TLMM config of GPIO8/9/53..56, and (optionally) one RPMh vote for ldoa18.
++ * Normal probe reads the touch IC. Optional boot-arg bit 8 loads the vendor
++ * Huaxing firmware into volatile PRAM/DRAM and starts it; it does not erase
++ * or write nonvolatile flash. Firmware bytes are supplied in /chosen by
++ * tools/mkpayload.py --touch-firmware and are never embedded in this patch.
 + *
 + * Boot-arg sweettouchspi (bit flags, default 0 = off):
 + *   1  probe: clocks, SE, pins, reset pulse, read chip id, log everything
 + *   2  vote ldoa18 = 1800 mV through RPMh before the reset pulse
 + *   4  after a good chip id, poll touch reports and feed iOS HID events
++ *   8  load the supplied Huaxing image into volatile PRAM/DRAM and start it
 + * Other boot-args: sweettouchdelay (s, default 45), sweettouchspidiv
 + * (SE clock divider from 19.2 MHz, default 3 = 6.4 MHz; DT limit is 8 MHz).
 + * Keep sweettouch=0 so the old sweet I2C driver stays off.
@@ -65,6 +67,7 @@ Subject: [PATCH] sweet: add staged Joyeuse SPI touch probe
 +#include <kern/sched_prim.h>
 +#include <machine/machine_routines.h>
 +#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 +extern kern_return_t thread_terminate(thread_t);
@@ -493,6 +496,207 @@ Subject: [PATCH] sweet: add staged Joyeuse SPI touch probe
 +	return err;
 +}
 +
++#define TS_FW_APPINFO_OFFSET 0x100u
++#define TS_FW_APP2_OFFSET    (88u * 1024u)
++#define TS_FW_ECC_MAX        32766u
++#define TS_FW_WRITE_CHUNK    64u
++#define TS_FW_ECC_OK         0xa5u
++
++static void
++ts_fw_reset_controller(void)
++{
++	ts_gpio(ts.north, TS_PIN_RESET, 0, 3, 3, true, false);
++	ts_wait(2);
++	ts_gpio(ts.north, TS_PIN_RESET, 0, 3, 3, true, true);
++	ts_wait(300);
++}
++
++static uint16_t
++ts_fw_ecc(const uint8_t *data, unsigned len)
++{
++	uint16_t ecc = 0;
++	for (unsigned i = 0; i < len; i += 2) {
++		ecc ^= (uint16_t)(((uint16_t)data[i] << 8) | data[i + 1]);
++		for (unsigned bit = 0; bit < 16; ++bit) {
++			ecc = (ecc & 1u) ? (uint16_t)((ecc >> 1) ^ 0x8408u) :
++			    (uint16_t)(ecc >> 1);
++		}
++	}
++	return ecc;
++}
++
++static int
++ts_fw_ecc_check(const uint8_t *data, unsigned len, uint32_t address)
++{
++	for (unsigned offset = 0; offset < len;) {
++		unsigned chunk = len - offset;
++		if (chunk > TS_FW_ECC_MAX) {
++			chunk = TS_FW_ECC_MAX;
++		}
++		uint32_t addr = address + offset;
++		uint8_t cmd[6] = {
++			(uint8_t)(addr >> 16), (uint8_t)(addr >> 8), (uint8_t)addr,
++			(uint8_t)(chunk >> 16), (uint8_t)(chunk >> 8), (uint8_t)chunk
++		};
++		int err = ts_write(0xccu, cmd, sizeof(cmd));
++		if (err) {
++			return err;
++		}
++		uint8_t ready = 0;
++		for (unsigned retry = 0; retry < 100; ++retry) {
++			err = ts_read(0xceu, &ready, 1, false);
++			if (err) {
++				return err;
++			}
++			if (ready == TS_FW_ECC_OK) {
++				break;
++			}
++			delay(1);
++		}
++		if (ready != TS_FW_ECC_OK) {
++			return ETIMEDOUT;
++		}
++		uint8_t result[2] = {0};
++		err = ts_read(0xcdu, result, sizeof(result), false);
++		if (err) {
++			return err;
++		}
++		uint16_t controller = (uint16_t)(((uint16_t)result[0] << 8) | result[1]);
++		uint16_t host = ts_fw_ecc(data + offset, chunk);
++		if (controller != host) {
++			printf("SWEET TOUCHSPI: firmware ECC mismatch addr=%#x host=%#x controller=%#x\n",
++			    addr, host, controller);
++			return EIO;
++		}
++		offset += chunk;
++	}
++	return 0;
++}
++
++static int
++ts_fw_write_region(const uint8_t *data, unsigned len, uint32_t address)
++{
++	for (unsigned offset = 0; offset < len;) {
++		unsigned chunk = len - offset;
++		if (chunk > TS_FW_WRITE_CHUNK) {
++			chunk = TS_FW_WRITE_CHUNK;
++		}
++		uint32_t addr = address + offset;
++		uint8_t set_addr[3] = {
++			(uint8_t)(addr >> 16), (uint8_t)(addr >> 8), (uint8_t)addr
++		};
++		int err = ts_write(0xadu, set_addr, sizeof(set_addr));
++		if (err) {
++			return err;
++		}
++		err = ts_write(0xaeu, data + offset, chunk);
++		if (err) {
++			return err;
++		}
++		offset += chunk;
++	}
++	return 0;
++}
++
++static int
++ts_fw_load(const uint8_t *image, unsigned image_len)
++{
++	if (!image || image_len != 180224u ||
++	    image_len < TS_FW_APPINFO_OFFSET + 12u) {
++		printf("SWEET TOUCHSPI: firmware image size/availability invalid (%u)\n", image_len);
++		ts_fw_reset_controller();
++		return EINVAL;
++	}
++	const uint8_t *info = image + TS_FW_APPINFO_OFFSET;
++	unsigned code_len = ((unsigned)info[0] << 8) | info[1];
++	unsigned code_len_inv = ((unsigned)info[2] << 8) | info[3];
++	unsigned dram_len = ((unsigned)info[8] << 8) | info[9];
++	unsigned dram_len_inv = ((unsigned)info[10] << 8) | info[11];
++	unsigned app_size = code_len * 2u;
++	unsigned dram_size = dram_len * 2u;
++	if (!code_len || (code_len + code_len_inv != 0xffffu) ||
++	    !dram_len || (dram_len + dram_len_inv != 0xffffu) ||
++	    (app_size & 1u) || (dram_size & 1u) ||
++	    app_size > TS_FW_APP2_OFFSET || app_size + dram_size > image_len) {
++		printf("SWEET TOUCHSPI: firmware image header invalid app=%u dram=%u total=%u\n",
++		    app_size, dram_size, image_len);
++		ts_fw_reset_controller();
++		return EINVAL;
++	}
++	printf("SWEET TOUCHSPI: Huaxing image validated app=%u dram=%u total=%u\n",
++	    app_size, dram_size, image_len);
++
++	/* Follow the vendor upgrade path: hardware reset, 0x55, then ROM ID check. */
++	ts_gpio(ts.north, TS_PIN_RESET, 0, 3, 3, true, false);
++	ts_wait(2);
++	ts_gpio(ts.north, TS_PIN_RESET, 0, 3, 3, true, true);
++	ts_wait(8);
++	int err = ts_write(0x55u, NULL, 0);
++	if (err) {
++		ts_fw_reset_controller();
++		return err;
++	}
++	ts_wait(8);
++	uint8_t bootid[2] = {0};
++	err = ts_read(0x90u, bootid, sizeof(bootid), false);
++	if (err || bootid[0] != TS_CHIP_IDH || bootid[1] != TS_CHIP_IDL) {
++		printf("SWEET TOUCHSPI: refusing firmware write; boot id read err=%d id=%02x:%02x\n",
++		    err, bootid[0], bootid[1]);
++		ts_fw_reset_controller();
++		return err ? err : ENODEV;
++	}
++
++	err = ts_fw_write_region(image, app_size, 0);
++	if (!err) {
++		err = ts_fw_ecc_check(image, app_size, 0);
++	}
++	if (!err) {
++		err = ts_fw_write_region(image + app_size, dram_size, 0x00d00000u);
++	}
++	if (!err) {
++		err = ts_fw_ecc_check(image + app_size, dram_size, 0x00d00000u);
++	}
++	if (!err) {
++		err = ts_write(0x08u, NULL, 0);
++	}
++	if (err) {
++		printf("SWEET TOUCHSPI: volatile firmware load failed %d; resetting controller\n", err);
++		ts_fw_reset_controller();
++		return err;
++	}
++	ts_wait(50);
++	for (unsigned retry = 0; retry < 60 && !ts.dead; ++retry) {
++		uint8_t idh = 0, idl = 0;
++		int e1 = ts_read(0xa3u, &idh, 1, false);
++		int e2 = ts_read(0x9fu, &idl, 1, false);
++		if (!e1 && !e2 && idh == TS_CHIP_IDH && idl == TS_CHIP_IDL) {
++			printf("SWEET TOUCHSPI: volatile firmware running id=%02x:%02x after %u tries\n",
++			    idh, idl, retry + 1);
++			return 0;
++		}
++		ts_wait(50);
++	}
++	printf("SWEET TOUCHSPI: firmware started but application ID did not become valid\n");
++	ts_fw_reset_controller();
++	return EIO;
++}
++
++static int
++ts_fw_from_adt(const uint8_t **image, unsigned *image_len)
++{
++	DTEntry chosen = NULL;
++	const void *property = NULL;
++	unsigned int property_len = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "sweet,joyeuse-touch-firmware",
++	    &property, &property_len) != kSuccess || !property || !property_len) {
++		return ENOENT;
++	}
++	*image = (const uint8_t *)property;
++	*image_len = property_len;
++	return 0;
++}
++
 +static void
 +ts_report(uint32_t mask, const int *x, const int *y)
 +{
@@ -649,16 +853,40 @@ Subject: [PATCH] sweet: add staged Joyeuse SPI touch probe
 +		}
 +		printf("SWEET TOUCHSPI: boot-id fallback write=%d read=%d id=%02x:%02x\n",
 +		    werr, rerr, bootid[0], bootid[1]);
-+		/* The vendor boot-ID probe enters boot mode; reset back to normal firmware. */
-+		ts_gpio(ts.north, TS_PIN_RESET, 0, 3, 3, true, false);
-+		ts_wait(2);
-+		ts_gpio(ts.north, TS_PIN_RESET, 0, 3, 3, true, true);
-+		ts_wait(300);
-+		printf("SWEET TOUCHSPI: reset after boot-ID probe cfg=%#x io=%#x\n",
-+		    ts_rd(ts.north, TS_GPIO_CFG(TS_PIN_RESET)),
-+		    ts_rd(ts.north, TS_GPIO_IO(TS_PIN_RESET)));
-+		printf("SWEET TOUCHSPI: FT8756 not found; stopping (see raw rx lines above)\n");
-+		goto out;
++		if (!werr && !rerr && bootid[0] == TS_CHIP_IDH &&
++		    bootid[1] == TS_CHIP_IDL && (flags & 8)) {
++			ok = true;
++			idh = TS_CHIP_IDH;
++			idl = TS_CHIP_IDL;
++		} else {
++			/* The vendor boot-ID probe leaves the controller in ROM mode. */
++			ts_fw_reset_controller();
++			printf("SWEET TOUCHSPI: reset after boot-ID probe cfg=%#x io=%#x\n",
++			    ts_rd(ts.north, TS_GPIO_CFG(TS_PIN_RESET)),
++			    ts_rd(ts.north, TS_GPIO_IO(TS_PIN_RESET)));
++		}
++		if (!ok) {
++			printf("SWEET TOUCHSPI: FT8756 not found; stopping (see raw rx lines above)\n");
++			goto out;
++		}
++	}
++	if (flags & 8) {
++		const uint8_t *image = NULL;
++		unsigned image_len = 0;
++		int ferr = ts_fw_from_adt(&image, &image_len);
++		if (!ferr) {
++			ferr = ts_fw_load(image, image_len);
++		} else {
++			printf("SWEET TOUCHSPI: requested firmware load, ADT image unavailable %d\n", ferr);
++			ts_fw_reset_controller();
++		}
++		if (ferr) {
++			printf("SWEET TOUCHSPI: firmware load not completed (%d)\n", ferr);
++			goto out;
++		}
++		ok = true;
++		idh = TS_CHIP_IDH;
++		idl = TS_CHIP_IDL;
 +	}
 +	(void)ts_read(0xa6, &fw, 1, false);
 +	(void)ts_read(0xa8, &vendor, 1, false);

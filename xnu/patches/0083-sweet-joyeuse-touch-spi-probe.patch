@@ -30,7 +30,7 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 SPI touch support
  
 --- /dev/null
 +++ b/bsd/dev/sweet_touch_spi.c
-@@ -0,0 +1,927 @@
+@@ -0,0 +1,939 @@
 +/*
 + * JOYEUSE / miatoll (Redmi Note 9 Pro): FocalTech FT8756 SPI touch bring-up.
 + *
@@ -91,6 +91,7 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 SPI touch support
 +#define TS_SPI_MUX      2u          /* gpio=0, mi2s_0=1, qup15=2 */
 +#define TS_MAX_POINTS   10u         /* full 62-byte, 10-contact report */
 +#define TS_MAX_ID       10u
++#define TS_MAX_XFER     80u         /* bounded stack buffers; FIFO is streamed */
 +#define TS_CHIP_IDH     0x87u
 +#define TS_CHIP_IDL     0x56u
 +
@@ -137,7 +138,7 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 SPI touch support
 +static struct {
 +	vm_offset_t se, gcc, west, north;
 +	bool started, dead;
-+	unsigned max_xfer, div;
++	unsigned max_xfer, tx_depth, rx_depth, div;
 +	uint32_t irq_last;
 +	uint32_t active;
 +	int x[TS_MAX_ID], y[TS_MAX_ID];
@@ -253,10 +254,9 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 SPI touch support
 +		printf("SWEET TOUCHSPI: SE11 already busy; stopping\n");
 +		return false;
 +	}
-+	ts.max_xfer = depth * 4u;
-+	if (ts.max_xfer > 72u) {
-+		ts.max_xfer = 72u;
-+	}
++	ts.tx_depth = depth;
++	ts.rx_depth = (rx >> 16) & 0x3fu;
++	ts.max_xfer = TS_MAX_XFER;
 +	ts_wr(ts.se, 0xe18, 0);
 +	ts_wr(ts.se, 0xe1c, 0);
 +	ts_wr(ts.se, 0x644, 0);
@@ -287,8 +287,8 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 SPI touch support
 +	ts_wr(ts.se, 0x810, 0);
 +	ts_wr(ts.se, 0x814, ((rx >> 16) & 0x3fu) - 1u);
 +	ts_wr(ts.se, SE_IRQ_EN, SE_EVENTS);
-+	printf("SWEET TOUCHSPI: clk div=%u (%u kHz) fifo=%u bytes word-len=%#x packing=%#x/%#x\n",
-+	    ts.div, 19200u / ts.div, ts.max_xfer, ts_rd(ts.se, SE_SPI_WORDLEN),
++	printf("SWEET TOUCHSPI: clk div=%u (%u kHz) fifo tx/rx=%u/%u words max-xfer=%u word-len=%#x packing=%#x/%#x\n",
++	    ts.div, 19200u / ts.div, ts.tx_depth, ts.rx_depth, ts.max_xfer, ts_rd(ts.se, SE_SPI_WORDLEN),
 +	    ts_rd(ts.se, 0x260), ts_rd(ts.se, 0x264));
 +	if (ts_rd(ts.se, 0x260) != SE_PACK0 || ts_rd(ts.se, 0x264) != SE_PACK1 ||
 +	    ts_rd(ts.se, 0x284) != SE_PACK0 || ts_rd(ts.se, 0x288) != SE_PACK1) {
@@ -354,19 +354,31 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 SPI touch support
 +			err = EIO;
 +			break;
 +		}
-+		if (!sent && (irq & SE_TX_WM_IRQ)) {
-+			for (unsigned w = 0; w * 4u < len; ++w) {
++		if (irq & SE_TX_WM_IRQ) {
++			uint32_t queued = ts_rd(ts.se, SE_TX_COUNT) & 0xfffffffu;
++			if (queued > ts.tx_depth) {
++				err = EIO;
++				break;
++			}
++			unsigned free_words = ts.tx_depth - queued;
++			while (free_words-- && sent < len) {
 +				uint32_t word = 0;
-+				for (unsigned j = 0; j < 4u && w * 4u + j < len; ++j) {
-+					word |= (uint32_t)tx[w * 4u + j] << (8u * j);
++				unsigned bytes = len - sent;
++				if (bytes > 4u) {
++					bytes = 4u;
++				}
++				for (unsigned j = 0; j < bytes; ++j) {
++					word |= (uint32_t)tx[sent + j] << (8u * j);
 +				}
 +				ts_wr(ts.se, SE_TX, word);
++				sent += bytes;
 +			}
-+			sent = len;
-+			ts_wr(ts.se, SE_TX_WM, 0);
++			if (sent == len) {
++				ts_wr(ts.se, SE_TX_WM, 0);
++			}
 +		}
 +		uint32_t count = ts_rd(ts.se, SE_RX_COUNT) & 0x1ffffffu;
-+		if (count > 64 || count > (len - got + 3u) / 4u) {
++		if (count > ts.rx_depth || count > (len - got + 3u) / 4u) {
 +			err = EIO;
 +			break;
 +		}

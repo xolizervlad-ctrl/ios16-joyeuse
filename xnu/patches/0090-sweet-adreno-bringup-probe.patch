@@ -1,14 +1,15 @@
 --- a/bsd/dev/sweet_rpmh.c
 +++ b/bsd/dev/sweet_rpmh.c
-@@ -44,6 +44,7 @@
+@@ -44,6 +44,8 @@
  #define RH_DB_ENTRY     24u
  #define RH_DB_MAX       0x100000u /* policy bound, not a DT size */
  #define RH_VRM          4u
-+#define RH_ARC          2u       /* cmd-db slave id of RPMh ARC resources */
++#define RH_ARC          3u       /* cmd-db slave id of RPMh ARC resources; CMD_DB_HW_ARC == CMD_DB_HW_MIN == 3 (include/soc/qcom/cmd_db.h),
++				 * confirmed on device: cx.lvl entry addr=0x30000 */
  #define RH_TIMEOUT_US   100000u
  
  static vm_offset_t rh_rsc, rh_tcs, rh_dict, rh_db;
-@@ -227,7 +228,8 @@
+@@ -227,7 +229,8 @@
  }
  
  static int
@@ -18,7 +19,7 @@
  {
  	int chosen = -1;
  	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
-@@ -274,11 +276,8 @@
+@@ -274,11 +277,8 @@
  	}
  	/* From here an uncertain write/timeout quarantines our slot for this boot. */
  	rh_poisoned = true;
@@ -32,7 +33,7 @@
  		uint32_t cmd = b + c * RH_CMD_STRIDE;
  		if (!rh_sync(cmd + RH_MSGID, RH_WRITE_ACK) ||
  		    !rh_sync(cmd + RH_ADDR, address + offsets[c]) ||
-@@ -296,8 +295,8 @@
+@@ -296,8 +296,8 @@
  	for (unsigned us = 0; us < RH_TIMEOUT_US; ++us) {
  		irq = rh_read(rh_tcs, RH_IRQ_STATUS);
  		idle = rh_read(rh_tcs, b + RH_STATUS);
@@ -43,7 +44,7 @@
  			status[c] = rh_read(rh_tcs, b + RH_CMD_STATUS + c * RH_CMD_STRIDE);
  			complete &= status[c] != 0xffffffffu &&
  			    (status[c] & (RH_ISSUED | RH_COMPLETE)) == (RH_ISSUED | RH_COMPLETE);
-@@ -311,8 +310,12 @@
+@@ -311,8 +311,12 @@
  		}
  		delay(1);
  	}
@@ -58,7 +59,7 @@
  	if (!done) {
  		printf("SWEET RPMH: timeout; TCS quarantined, IRQ remains masked; no reset/retry\n");
  		return ETIMEDOUT;
-@@ -332,6 +335,131 @@
+@@ -332,6 +336,131 @@
  	return 0;
  }
  

@@ -58,7 +58,7 @@
  	if (!done) {
  		printf("SWEET RPMH: timeout; TCS quarantined, IRQ remains masked; no reset/retry\n");
  		return ETIMEDOUT;
-@@ -332,6 +335,130 @@
+@@ -332,6 +335,131 @@
  	return 0;
  }
  
@@ -121,7 +121,8 @@
 +			uint32_t len = rh_db16(e + 20);
 +			if ((addr >> 16) != RH_ARC || (addr & 15u) || (len & 1u) ||
 +			    len > RH_ARC_MAX_LVLS * 2u || !rh_range(off, len)) {
-+				printf("SWEET RPMH: invalid ARC entry for %s\n", res);
++				printf("SWEET RPMH: invalid ARC entry for %s (addr=%#x len=%u off=%#x)\n",
++				    res, addr, len, off);
 +				return EINVAL;
 +			}
 +			printf("SWEET RPMH: %s addr=%#x selector-table:", res, addr);

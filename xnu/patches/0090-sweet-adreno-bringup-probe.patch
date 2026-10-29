@@ -58,7 +58,7 @@
  	if (!done) {
  		printf("SWEET RPMH: timeout; TCS quarantined, IRQ remains masked; no reset/retry\n");
  		return ETIMEDOUT;
-@@ -332,6 +335,124 @@
+@@ -332,6 +335,130 @@
  	return 0;
  }
  
@@ -92,17 +92,23 @@
 +		key[i / 4] |= (uint32_t)(uint8_t)res[i] << (8u * (i % 4));
 +	}
 +	unsigned matches = 0;
++	/* 0090 boot evidence: ARC resources did NOT appear in a slave==2 bucket
++	 * header; VRM (ldoa18) works in the same dict, so scan every sane bucket
++	 * and validate the matched entry's own addr slave instead. */
++	printf("SWEET RPMH: ARC dict scan (bucket:slave/entries/aux/count):");
 +	for (unsigned i = 0; i < 8; ++i) {
 +		uint32_t h = 8u + 16u * i;
 +		unsigned slave = rh_db16(h);
-+		if (!slave) {
-+			break;
-+		}
 +		uint32_t entries = RH_DB_HEADER + rh_db16(h + 2);
 +		uint32_t aux = RH_DB_HEADER + rh_db16(h + 4);
 +		unsigned count = rh_db16(h + 6);
-+		if (slave != RH_ARC || (entries & 3u) ||
-+		    !rh_range(entries, count * RH_DB_ENTRY) || !rh_range(aux, 0)) {
++		printf(" %u:%u/%#x/%#x/%u", i, slave,
++		    rh_db16(h + 2), rh_db16(h + 4), count);
++		if (!slave) {
++			break;
++		}
++		if ((entries & 3u) || !rh_range(entries, count * RH_DB_ENTRY) ||
++		    !rh_range(aux, 0)) {
 +			continue;
 +		}
 +		for (unsigned j = 0; j < count; ++j) {

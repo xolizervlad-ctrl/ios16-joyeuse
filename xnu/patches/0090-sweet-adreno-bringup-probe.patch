@@ -96,7 +96,7 @@
 +	/* 0090 boot evidence: ARC resources did NOT appear in a slave==2 bucket
 +	 * header; VRM (ldoa18) works in the same dict, so scan every sane bucket
 +	 * and validate the matched entry's own addr slave instead. */
-+	printf("SWEET RPMH: ARC dict scan rev-c (bucket:slave/entries/aux/count):");
++	printf("SWEET RPMH: ARC dict scan rev-d (bucket:slave/entries/aux/count):");
 +	for (unsigned i = 0; i < 8; ++i) {
 +		uint32_t h = 8u + 16u * i;
 +		unsigned slave = rh_db16(h);
@@ -234,7 +234,7 @@
  #define SWEET_GPUCC_GX_GDSCR    0x100cu
  #define SWEET_GPUCC_CX_GDSCR    0x106cu
  #define SWEET_GPUCC_AHB_CLK     0x1078u
-@@ -66,6 +79,297 @@
+@@ -66,6 +79,311 @@
  	    cx, (cx >> 31) ? "power on" : "power off", ahb);
  }
  
@@ -486,6 +486,20 @@
 +	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) | SWEET_ADRENO_RCG_ROOT_EN);
 +	if (!sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD, SWEET_ADRENO_RCG_ROOT_OFF,
 +	    false, 1000, "RCG root-on")) {
++		/* rev-d bisect: PLL0 source failed; try always-on TCXO (src 0). */
++		IOLog("SWEET ADRENO: RCG diag (PLL0 src): cfg=%#x cmd=%#x pll0=%#x gx_gdscr=%#x cx_gdscr=%#x; retry with TCXO\n",
++		    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG), sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD),
++		    sweet_adreno_rd(cc, pl), sweet_adreno_rd(cc, SWEET_GPUCC_GX_GDSCR),
++		    sweet_adreno_rd(cc, SWEET_GPUCC_CX_GDSCR));
++		sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CFG,
++		    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG) & ~(0x7u << 8));
++		sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
++		    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) | SWEET_ADRENO_RCG_UPDATE);
++		delay(10);
++		bool tcxo_ok = sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD,
++		    SWEET_ADRENO_RCG_ROOT_OFF, false, 1000, "RCG root-on (TCXO)");
++		IOLog("SWEET ADRENO: RCG TCXO result=%d cfg=%#x cmd=%#x; aborted\n", tcxo_ok,
++		    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG), sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD));
 +		sweet_adreno_thread_exit();
 +		return;
 +	}
@@ -532,7 +546,7 @@
  class SweetAdrenoProbe : public IOService {
  	OSDeclareDefaultStructors(SweetAdrenoProbe);
  
-@@ -100,6 +404,9 @@
+@@ -100,6 +418,9 @@
  	uint32_t probe = 0;
  	if (PE_parse_boot_argn("sweetadreno", &probe, sizeof(probe)) && probe != 0) {
  		sweet_adreno_power_probe();

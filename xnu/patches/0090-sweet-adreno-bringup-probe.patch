@@ -96,7 +96,7 @@
 +	/* 0090 boot evidence: ARC resources did NOT appear in a slave==2 bucket
 +	 * header; VRM (ldoa18) works in the same dict, so scan every sane bucket
 +	 * and validate the matched entry's own addr slave instead. */
-+	printf("SWEET RPMH: ARC dict scan rev-b (bucket:slave/entries/aux/count):");
++	printf("SWEET RPMH: ARC dict scan rev-c (bucket:slave/entries/aux/count):");
 +	for (unsigned i = 0; i < 8; ++i) {
 +		uint32_t h = 8u + 16u * i;
 +		unsigned slave = rh_db16(h);
@@ -131,11 +131,11 @@
 +			for (unsigned w = 0; w < len / 2u; ++w) {
 +				unsigned lvl = rh_db16(off + 2u * w) + RH_ARC_LEVEL_OFF;
 +				printf(" hlvl%u=vlvl%u", w, lvl);
-+				if (lvl == vlvl && sel == RH_ARC_MAX_LVLS) {
++				if (lvl >= vlvl && (sel == RH_ARC_MAX_LVLS || lvl < rh_db16(off + 2u * sel) + RH_ARC_LEVEL_OFF)) {
 +					sel = w;
 +				}
 +			}
-+			printf("\n");
++			printf(" -> selector %u for vlvl>=%u\n", sel, vlvl);
 +			*address = addr;
 +			*selector = sel;
 +			++matches;

@@ -96,7 +96,7 @@
 +	/* 0090 boot evidence: ARC resources did NOT appear in a slave==2 bucket
 +	 * header; VRM (ldoa18) works in the same dict, so scan every sane bucket
 +	 * and validate the matched entry's own addr slave instead. */
-+	printf("SWEET RPMH: ARC dict scan rev-d (bucket:slave/entries/aux/count):");
++	printf("SWEET RPMH: ARC dict scan rev-e (bucket:slave/entries/aux/count):");
 +	for (unsigned i = 0; i < 8; ++i) {
 +		uint32_t h = 8u + 16u * i;
 +		unsigned slave = rh_db16(h);
@@ -234,7 +234,7 @@
  #define SWEET_GPUCC_GX_GDSCR    0x100cu
  #define SWEET_GPUCC_CX_GDSCR    0x106cu
  #define SWEET_GPUCC_AHB_CLK     0x1078u
-@@ -66,6 +79,311 @@
+@@ -66,6 +79,341 @@
  	    cx, (cx >> 31) ? "power on" : "power off", ahb);
  }
  
@@ -484,22 +484,52 @@
 +	/* Force-enable (CLK_RCG2 set_force_enable) and poll root status. */
 +	sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
 +	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) | SWEET_ADRENO_RCG_ROOT_EN);
++	/*
++	 * rev-e: out_1.txt showed ROOT_OFF stays set even with the TCXO source, so the
++	 * RCG is not startable while the GX domain is off. Downstream marks the GX
++	 * GDSC qcom,force-enable-root-clk + qcom,reset-aon-logic (atoll.dtsi), i.e.
++	 * the root is force-enabled BEFORE the GDSC is enabled; do the same here
++	 * (gdsc-regulator.c gdsc_enable: GX_BCR pulse 0x1008, GX_DOMAIN_MISC 0x1508
++	 * GMEM_RESET bit4 pulse + CLAMP_IO bit0 clear, then clear SW_COLLAPSE and
++	 * poll PWR_ON in GX_GDSCR). ROOT_EN is already set above.
++	 */
++	bool root_ok = sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD,
++	    SWEET_ADRENO_RCG_ROOT_OFF, false, 200, "RCG root-on (pre-GX, expected to fail)");
++	uint32_t gxr = sweet_adreno_rd(cc, SWEET_GPUCC_GX_GDSCR);
++	IOLog("SWEET ADRENO: GX GDSCR=%#x bcr=%#x domain=%#x root-on=%d; enabling GX GDSC\n",
++	    gxr, sweet_adreno_rd(cc, 0x1008u), sweet_adreno_rd(cc, 0x1508u), root_ok);
++	if ((gxr & SWEET_ADRENO_HW_CONTROL) != 0) {
++		IOLog("SWEET ADRENO: GX GDSC is under HW control; aborted\n");
++		sweet_adreno_thread_exit();
++		return;
++	}
++	sweet_adreno_wr(cc, 0x1008u, sweet_adreno_rd(cc, 0x1008u) | 1u);
++	delay(2);
++	sweet_adreno_wr(cc, 0x1008u, sweet_adreno_rd(cc, 0x1008u) & ~1u);
++	delay(2);
++	sweet_adreno_wr(cc, 0x1508u, sweet_adreno_rd(cc, 0x1508u) | (1u << 4));
++	delay(2);
++	sweet_adreno_wr(cc, 0x1508u, sweet_adreno_rd(cc, 0x1508u) & ~(1u << 4));
++	delay(2);
++	sweet_adreno_wr(cc, 0x1508u, sweet_adreno_rd(cc, 0x1508u) & ~1u);
++	delay(2);
++	sweet_adreno_wr(cc, SWEET_GPUCC_GX_GDSCR, gxr & ~SWEET_ADRENO_SW_COLLAPSE);
++	delay(2);
++	if (!sweet_adreno_poll(cc, SWEET_GPUCC_GX_GDSCR, SWEET_ADRENO_PWR_ON, true,
++	    10000, "GX GDSC power-on")) {
++		IOLog("SWEET ADRENO: GX GDSC enable failed; GDSCR=%#x domain=%#x rcg=%#x; aborted\n",
++		    sweet_adreno_rd(cc, SWEET_GPUCC_GX_GDSCR), sweet_adreno_rd(cc, 0x1508u),
++		    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD));
++		sweet_adreno_thread_exit();
++		return;
++	}
++	delay(2);
++	IOLog("SWEET ADRENO: GX GDSC on: GDSCR=%#x domain=%#x rcg cmd=%#x cfg=%#x\n",
++	    sweet_adreno_rd(cc, SWEET_GPUCC_GX_GDSCR), sweet_adreno_rd(cc, 0x1508u),
++	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD), sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG));
 +	if (!sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD, SWEET_ADRENO_RCG_ROOT_OFF,
-+	    false, 1000, "RCG root-on")) {
-+		/* rev-d bisect: PLL0 source failed; try always-on TCXO (src 0). */
-+		IOLog("SWEET ADRENO: RCG diag (PLL0 src): cfg=%#x cmd=%#x pll0=%#x gx_gdscr=%#x cx_gdscr=%#x; retry with TCXO\n",
-+		    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG), sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD),
-+		    sweet_adreno_rd(cc, pl), sweet_adreno_rd(cc, SWEET_GPUCC_GX_GDSCR),
-+		    sweet_adreno_rd(cc, SWEET_GPUCC_CX_GDSCR));
-+		sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CFG,
-+		    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG) & ~(0x7u << 8));
-+		sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
-+		    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) | SWEET_ADRENO_RCG_UPDATE);
-+		delay(10);
-+		bool tcxo_ok = sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD,
-+		    SWEET_ADRENO_RCG_ROOT_OFF, false, 1000, "RCG root-on (TCXO)");
-+		IOLog("SWEET ADRENO: RCG TCXO result=%d cfg=%#x cmd=%#x; aborted\n", tcxo_ok,
-+		    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG), sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD));
++	    false, 1000, "RCG root-on (after GX on)")) {
++		IOLog("SWEET ADRENO: RCG still off with GX on; aborted before GPU access\n");
 +		sweet_adreno_thread_exit();
 +		return;
 +	}
@@ -546,7 +576,7 @@
  class SweetAdrenoProbe : public IOService {
  	OSDeclareDefaultStructors(SweetAdrenoProbe);
  
-@@ -100,6 +418,9 @@
+@@ -100,6 +448,9 @@
  	uint32_t probe = 0;
  	if (PE_parse_boot_argn("sweetadreno", &probe, sizeof(probe)) && probe != 0) {
  		sweet_adreno_power_probe();

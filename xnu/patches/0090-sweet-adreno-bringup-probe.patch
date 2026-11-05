@@ -234,7 +234,7 @@
  #define SWEET_GPUCC_GX_GDSCR    0x100cu
  #define SWEET_GPUCC_CX_GDSCR    0x106cu
  #define SWEET_GPUCC_AHB_CLK     0x1078u
-@@ -66,6 +79,476 @@
+@@ -66,6 +79,524 @@
  	    cx, (cx >> 31) ? "power on" : "power off", ahb);
  }
  
@@ -255,8 +255,11 @@
 + *      the GDSC's hw-ctrl-addr syscon register (phandle 0xc2 =
 + *      /soc/syscon@5091540 = GPUCC+0x1540).
 + *   3. gpu_cc_ahb_clk (GPUCC+0x1078) branch enable; poll CLK_OFF (bit 31)
-+ *      until clear, then isolate the RCG by testing its TCXO parent before
-+ *      any PLL or GX GDSC writes; the root is disabled again afterward.
++ *      until clear. Enable the KGSL-declared DDRSS GPU AXI (GCC+0x4452c)
++ *      and GPU MEMNOC GFX (GCC+0x7100c) interface clocks before the core
++ *      clock, as in the downstream clock group. Then isolate the RCG by
++ *      testing its TCXO parent before any PLL or GX GDSC writes; the root is
++ *      disabled again afterward.
 + *   4. gpu_cc_pll0 (fabia, 19.2 MHz xo): static gpu_cc_pll0_config of
 + *      gpucc-sdmmagpie.c (the driver bound to qcom,atoll-gpucc):
 + *      L=0x12(+4), CAL_L=0x3f(+8; FABIA_CAL_L_VAL offset receives the
@@ -302,6 +305,8 @@
 +#define SWEET_ADRENO_RCG_CMD     0x101cu
 +#define SWEET_ADRENO_RCG_CFG     0x1020u
 +#define SWEET_GPUCC_RBBMTIMER_CLK 0x109cu /* GPU_CC_CXO_CLK, KGSL rbbmtimer_clk */
++#define SWEET_GCC_DDRSS_GPU_AXI_CLK 0x4452cu /* KGSL mem_clk */
++#define SWEET_GCC_GPU_MEMNOC_GFX_CLK 0x7100cu /* KGSL mem_iface_clk */
 +#define SWEET_ADRENO_GFX3D_CBCR  0x1054u
 +#define SWEET_ADRENO_CX_GFX3D    0x10a4u
 +#define SWEET_ADRENO_RBBM_VERSION 0x40u
@@ -393,6 +398,22 @@
 +		return;
 +	}
 +
++	vm_offset_t gcc = ml_io_map((vm_offset_t)SWEET_GCC_PA, (vm_size_t)SWEET_GCC_SIZE);
++	if (gcc == 0) {
++		IOLog("SWEET ADRENO: GCC map failed; sequence aborted\n");
++		sweet_adreno_thread_exit();
++		return;
++	}
++	uint32_t gpu_cfg_ahb = sweet_adreno_rd(gcc, SWEET_GCC_GPU_CFG_AHB);
++	IOLog("SWEET ADRENO: GCC GPU_CFG_AHB before GPU fabric clocks=%#x\n",
++	    gpu_cfg_ahb);
++	if ((gpu_cfg_ahb & 1u) == 0 ||
++	    (gpu_cfg_ahb & SWEET_CBCR_CLK_OFF) != 0) {
++		IOLog("SWEET ADRENO: GCC GPU_CFG_AHB is not on; sequence aborted\n");
++		sweet_adreno_thread_exit();
++		return;
++	}
++
 +	/* Step 2: CX GDSC (gdsc-regulator.c enable semantics). */
 +	uint32_t gdscr = sweet_adreno_rd(cc, SWEET_GPUCC_CX_GDSCR);
 +	IOLog("SWEET ADRENO: CX GDSCR=%#x hwctrl-status=%#x before enable\n",
@@ -455,6 +476,33 @@
 +	}
 +	IOLog("SWEET ADRENO: RBBM timer CBCR on=%#x\n",
 +	    sweet_adreno_rd(cc, SWEET_GPUCC_RBBMTIMER_CLK));
++
++	/*
++	 * KGSL's miatoll device tree names these GCC clocks mem_clk and
++	 * mem_iface_clk. They are off in the captured baseline, so enable them
++	 * before the GFX3D core path, matching the KGSL clock-group ordering.
++	 */
++	uint32_t ddr_gpu_axi = sweet_adreno_rd(gcc, SWEET_GCC_DDRSS_GPU_AXI_CLK);
++	IOLog("SWEET ADRENO: DDRSS GPU AXI CBCR before=%#x\n", ddr_gpu_axi);
++	sweet_adreno_wr(gcc, SWEET_GCC_DDRSS_GPU_AXI_CLK, ddr_gpu_axi | 1u);
++	if (!sweet_adreno_poll(gcc, SWEET_GCC_DDRSS_GPU_AXI_CLK,
++	    SWEET_CBCR_CLK_OFF, false, 1000, "DDRSS GPU AXI clock-on")) {
++		sweet_adreno_thread_exit();
++		return;
++	}
++	IOLog("SWEET ADRENO: DDRSS GPU AXI CBCR on=%#x\n",
++	    sweet_adreno_rd(gcc, SWEET_GCC_DDRSS_GPU_AXI_CLK));
++
++	uint32_t gpu_memnoc = sweet_adreno_rd(gcc, SWEET_GCC_GPU_MEMNOC_GFX_CLK);
++	IOLog("SWEET ADRENO: GPU MEMNOC GFX CBCR before=%#x\n", gpu_memnoc);
++	sweet_adreno_wr(gcc, SWEET_GCC_GPU_MEMNOC_GFX_CLK, gpu_memnoc | 1u);
++	if (!sweet_adreno_poll(gcc, SWEET_GCC_GPU_MEMNOC_GFX_CLK,
++	    SWEET_CBCR_CLK_OFF, false, 1000, "GPU MEMNOC GFX clock-on")) {
++		sweet_adreno_thread_exit();
++		return;
++	}
++	IOLog("SWEET ADRENO: GPU MEMNOC GFX CBCR on=%#x\n",
++	    sweet_adreno_rd(gcc, SWEET_GCC_GPU_MEMNOC_GFX_CLK));
 +
 +	/*
 +	 * Isolate the RCG and always-on TCXO path before PLL/GX changes. This

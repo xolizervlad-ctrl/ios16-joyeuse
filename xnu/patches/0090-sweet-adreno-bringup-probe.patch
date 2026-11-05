@@ -234,7 +234,7 @@
  #define SWEET_GPUCC_GX_GDSCR    0x100cu
  #define SWEET_GPUCC_CX_GDSCR    0x106cu
  #define SWEET_GPUCC_AHB_CLK     0x1078u
-@@ -66,6 +79,421 @@
+@@ -66,6 +79,458 @@
  	    cx, (cx >> 31) ? "power on" : "power off", ahb);
  }
  
@@ -255,7 +255,8 @@
 + *      the GDSC's hw-ctrl-addr syscon register (phandle 0xc2 =
 + *      /soc/syscon@5091540 = GPUCC+0x1540).
 + *   3. gpu_cc_ahb_clk (GPUCC+0x1078) branch enable; poll CLK_OFF (bit 31)
-+ *      until clear.
++ *      until clear, then isolate the RCG by testing its TCXO parent before
++ *      any PLL or GX GDSC writes; the root is disabled again afterward.
 + *   4. gpu_cc_pll0 (fabia, 19.2 MHz xo): static gpu_cc_pll0_config of
 + *      gpucc-sdmmagpie.c (the driver bound to qcom,atoll-gpucc):
 + *      L=0x12(+4), CAL_L=0x3f(+8; FABIA_CAL_L_VAL offset receives the
@@ -436,6 +437,42 @@
 +		sweet_adreno_thread_exit();
 +		return;
 +	}
++
++	/*
++	 * Isolate the RCG and always-on TCXO path before PLL/GX changes. This
++	 * distinguishes a general root/RCG problem from PLL or GX sequencing.
++	 */
++	uint32_t test_rcfg = sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG);
++	test_rcfg &= ~SWEET_ADRENO_CFG_MASK;
++	test_rcfg |= 1u; /* pre_div=1, src=0 (TCXO) */
++	sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CFG, test_rcfg);
++	uint32_t test_cmd = sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD);
++	sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
++	    test_cmd | SWEET_ADRENO_RCG_UPDATE);
++	if (!sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD,
++	    SWEET_ADRENO_RCG_UPDATE, false, 1000, "TCXO isolation update")) {
++		sweet_adreno_thread_exit();
++		return;
++	}
++	sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
++	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) |
++	    SWEET_ADRENO_RCG_ROOT_EN);
++	bool tcxo_pre_pll_ok = sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD,
++	    SWEET_ADRENO_RCG_ROOT_OFF, false, 200,
++	    "TCXO root-on before PLL/GX");
++	sweet_adreno_rcg_snapshot(cc, "TCXO isolation before PLL/GX");
++	sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
++	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) &
++	    ~SWEET_ADRENO_RCG_ROOT_EN);
++	if (!sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD,
++	    SWEET_ADRENO_RCG_ROOT_OFF, true, 1000,
++	    "TCXO root-off after isolation")) {
++		IOLog("SWEET ADRENO: cannot safely stop TCXO isolation clock; aborted\n");
++		sweet_adreno_thread_exit();
++		return;
++	}
++	IOLog("SWEET ADRENO: TCXO isolation before PLL/GX result=%d\n",
++	    tcxo_pre_pll_ok);
 +
 +	/* Step 4: gpu_cc_pll0 (fabia). */
 +	uint32_t pl = SWEET_ADRENO_PLL;
@@ -656,7 +693,7 @@
  class SweetAdrenoProbe : public IOService {
  	OSDeclareDefaultStructors(SweetAdrenoProbe);
  
-@@ -100,6 +528,9 @@
+@@ -100,6 +565,9 @@
  	uint32_t probe = 0;
  	if (PE_parse_boot_argn("sweetadreno", &probe, sizeof(probe)) && probe != 0) {
  		sweet_adreno_power_probe();

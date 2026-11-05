@@ -87,8 +87,10 @@ jobs:
             -C .. sdk-kernel-platform
           ls -la buildtree.tgz
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload build tree (optional)
+        uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: xnu-buildtree
           path: buildtree.tgz
@@ -155,8 +157,10 @@ jobs:
           echo "::error::Failed to publish kernel release $tag after 5 attempts."
           exit 1
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload kernel artifact (optional)
+        uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: xnu-kernel
           path: out/

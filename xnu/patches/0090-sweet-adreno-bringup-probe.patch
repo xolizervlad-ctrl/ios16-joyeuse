@@ -96,7 +96,7 @@
 +	/* 0090 boot evidence: ARC resources did NOT appear in a slave==2 bucket
 +	 * header; VRM (ldoa18) works in the same dict, so scan every sane bucket
 +	 * and validate the matched entry's own addr slave instead. */
-+	printf("SWEET RPMH: ARC dict scan rev-e (bucket:slave/entries/aux/count):");
++	printf("SWEET RPMH: ARC dict scan rev-f (bucket:slave/entries/aux/count):");
 +	for (unsigned i = 0; i < 8; ++i) {
 +		uint32_t h = 8u + 16u * i;
 +		unsigned slave = rh_db16(h);
@@ -234,7 +234,7 @@
  #define SWEET_GPUCC_GX_GDSCR    0x100cu
  #define SWEET_GPUCC_CX_GDSCR    0x106cu
  #define SWEET_GPUCC_AHB_CLK     0x1078u
-@@ -66,6 +79,341 @@
+@@ -66,6 +79,403 @@
  	    cx, (cx >> 31) ? "power on" : "power off", ahb);
  }
  
@@ -274,7 +274,9 @@
 + *      (+4) set to pre_div field 1 (rate = parent x 2 / (1 + 1) = parent)
 + *      with src 1 (= P_CRC_DIV per gpu_cc_parent_map_2) and mode 0,
 + *      committed with the CMD UPDATE bit; then CMD ROOT_EN held until CMD
-+ *      ROOT_OFF (bit 31) reads clear (FORCE_ENABLE_RCG semantics).
++ *      ROOT_OFF (bit 31) reads clear (FORCE_ENABLE_RCG semantics). The GX
++ *      GDSC is enabled; rev-f re-arms the RCG after power-up and
++ *      retries with TCXO if the PLL0 source still will not start.
 + *   6. gpu_cc_gx_gfx3d_clk branch (GPUCC+0x1054): enable bit set, no halt
 + *      poll (BRANCH_HALT_SKIP style). Minimum ctx-facing core clock needed
 + *      for RBBM register reads; cx_gfx3d (GPUCC+0x10a4) is printed for
@@ -283,8 +285,8 @@
 + *      0x06010800 (A618 rev 1.8; same number the DT publishes as
 + *      qcom,chipid).
 + *
-+ * GX GDSC, GMU, HFI, SQE, zap and the SMMU are deliberately untouched:
-+ * they are GMU/hypervisor-managed and belong to later bring-up stages.
++ * GMU, HFI, SQE, secure zap firmware and the SMMU are deliberately untouched;
++ * they belong to later bring-up stages.
 + * The bootloader leaves every GPU clock collapsed at fastboot-boot time
 + * (0089 evidence: 37/90 GCC branches on, none GPU-related), so a
 + * sweetadreno=2 boot re-arms the sequence from cold each boot; no state is
@@ -485,16 +487,17 @@
 +	sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
 +	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) | SWEET_ADRENO_RCG_ROOT_EN);
 +	/*
-+	 * rev-e: out_1.txt showed ROOT_OFF stays set even with the TCXO source, so the
-+	 * RCG is not startable while the GX domain is off. Downstream marks the GX
-+	 * GDSC qcom,force-enable-root-clk + qcom,reset-aon-logic (atoll.dtsi), i.e.
-+	 * the root is force-enabled BEFORE the GDSC is enabled; do the same here
-+	 * (gdsc-regulator.c gdsc_enable: GX_BCR pulse 0x1008, GX_DOMAIN_MISC 0x1508
-+	 * GMEM_RESET bit4 pulse + CLAMP_IO bit0 clear, then clear SW_COLLAPSE and
-+	 * poll PWR_ON in GX_GDSCR). ROOT_EN is already set above.
++	 * rev-e showed ROOT_OFF both before and after GX power-up. Downstream marks
++	 * the GX GDSC qcom,force-enable-root-clk + qcom,reset-aon-logic (atoll.dtsi),
++	 * i.e. force the root before GDSC enable (gdsc-regulator.c: GX_BCR pulse
++	 * 0x1008, GMEM_RESET bit4 pulse + CLAMP_IO clear at 0x1508, then clear
++	 * SW_COLLAPSE and poll PWR_ON in GX_GDSCR). rev-f re-arms the RCG after
++	 * power-up, retries PLL0 first, then TCXO, and never reads GPU MMIO unless
++	 * the root starts.
 +	 */
 +	bool root_ok = sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD,
 +	    SWEET_ADRENO_RCG_ROOT_OFF, false, 200, "RCG root-on (pre-GX, expected to fail)");
++	uint32_t rcg_source = 1u;
 +	uint32_t gxr = sweet_adreno_rd(cc, SWEET_GPUCC_GX_GDSCR);
 +	IOLog("SWEET ADRENO: GX GDSCR=%#x bcr=%#x domain=%#x root-on=%d; enabling GX GDSC\n",
 +	    gxr, sweet_adreno_rd(cc, 0x1008u), sweet_adreno_rd(cc, 0x1508u), root_ok);
@@ -527,12 +530,71 @@
 +	IOLog("SWEET ADRENO: GX GDSC on: GDSCR=%#x domain=%#x rcg cmd=%#x cfg=%#x\n",
 +	    sweet_adreno_rd(cc, SWEET_GPUCC_GX_GDSCR), sweet_adreno_rd(cc, 0x1508u),
 +	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD), sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG));
-+	if (!sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD, SWEET_ADRENO_RCG_ROOT_OFF,
-+	    false, 1000, "RCG root-on (after GX on)")) {
-+		IOLog("SWEET ADRENO: RCG still off with GX on; aborted before GPU access\n");
++	root_ok = sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD, SWEET_ADRENO_RCG_ROOT_OFF,
++	    false, 200, "RCG root-on after GX");
++	if (!root_ok) {
++		IOLog("SWEET ADRENO: re-arming PLL0 RCG after GX power-up\n");
++		uint32_t cmd = sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD);
++		sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD, cmd & ~SWEET_ADRENO_RCG_ROOT_EN);
++		if (!sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD, SWEET_ADRENO_RCG_ROOT_OFF,
++		    true, 1000, "RCG root-off before PLL0 re-arm")) {
++			IOLog("SWEET ADRENO: could not stop RCG before re-arm; aborted\n");
++			sweet_adreno_thread_exit();
++			return;
++		}
++		cmd = sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD);
++		sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD, cmd | SWEET_ADRENO_RCG_UPDATE);
++		if (!sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD, SWEET_ADRENO_RCG_UPDATE,
++		    false, 1000, "RCG update ack after PLL0 re-arm")) {
++			sweet_adreno_thread_exit();
++			return;
++		}
++		sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
++		    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) | SWEET_ADRENO_RCG_ROOT_EN);
++		root_ok = sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD,
++		    SWEET_ADRENO_RCG_ROOT_OFF, false, 1000, "RCG root-on (PLL0 re-arm after GX)");
++	}
++
++	if (!root_ok) {
++		IOLog("SWEET ADRENO: PLL0 RCG still off; retrying with TCXO after GX\n");
++		uint32_t cmd = sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD);
++		sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD, cmd & ~SWEET_ADRENO_RCG_ROOT_EN);
++		if (!sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD, SWEET_ADRENO_RCG_ROOT_OFF,
++		    true, 1000, "RCG root-off before TCXO retry")) {
++			IOLog("SWEET ADRENO: could not stop RCG before TCXO retry; aborted\n");
++			sweet_adreno_thread_exit();
++			return;
++		}
++		rcfg = sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG);
++		rcfg &= ~SWEET_ADRENO_CFG_MASK;
++		rcfg |= 1u; /* pre_div=1, src=0 (TCXO) */
++		sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CFG, rcfg);
++		cmd = sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD);
++		sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
++		    (cmd & ~SWEET_ADRENO_RCG_ROOT_EN) | SWEET_ADRENO_RCG_UPDATE);
++		if (!sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD, SWEET_ADRENO_RCG_UPDATE,
++		    false, 1000, "RCG update ack after TCXO select")) {
++			sweet_adreno_thread_exit();
++			return;
++		}
++		sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
++		    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) | SWEET_ADRENO_RCG_ROOT_EN);
++		root_ok = sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD,
++		    SWEET_ADRENO_RCG_ROOT_OFF, false, 1000, "RCG root-on (TCXO after GX)");
++		if (root_ok) {
++			rcg_source = 0u;
++		}
++	}
++
++	if (!root_ok) {
++		IOLog("SWEET ADRENO: RCG root still off after GX/PLL0/TCXO; aborted before GPU access\n");
 +		sweet_adreno_thread_exit();
 +		return;
 +	}
++	IOLog("SWEET ADRENO: RCG root-on source=%s cfg=%#x cmd=%#x\n",
++	    rcg_source == 0 ? "TCXO" : "PLL0",
++	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG),
++	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD));
 +
 +	/* Step 6: gx_gfx3d branch (no halt poll). */
 +	IOLog("SWEET ADRENO: gx_gfx3d cbc before=%#x (cx_gfx3d=%#x)\n",
@@ -576,7 +638,7 @@
  class SweetAdrenoProbe : public IOService {
  	OSDeclareDefaultStructors(SweetAdrenoProbe);
  
-@@ -100,6 +448,9 @@
+@@ -100,6 +510,9 @@
  	uint32_t probe = 0;
  	if (PE_parse_boot_argn("sweetadreno", &probe, sizeof(probe)) && probe != 0) {
  		sweet_adreno_power_probe();

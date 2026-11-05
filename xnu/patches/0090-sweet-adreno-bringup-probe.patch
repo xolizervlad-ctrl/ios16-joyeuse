@@ -234,7 +234,7 @@
  #define SWEET_GPUCC_GX_GDSCR    0x100cu
  #define SWEET_GPUCC_CX_GDSCR    0x106cu
  #define SWEET_GPUCC_AHB_CLK     0x1078u
-@@ -66,6 +79,403 @@
+@@ -66,6 +79,421 @@
  	    cx, (cx >> 31) ? "power on" : "power off", ahb);
  }
  
@@ -339,6 +339,18 @@
 +	IOLog("SWEET ADRENO: bring-up timeout: %s (reg %#x=%#x)\n",
 +	    what, off, sweet_adreno_rd(base, off));
 +	return false;
++}
++
++static void
++sweet_adreno_rcg_snapshot(vm_offset_t base, const char *stage)
++{
++	IOLog("SWEET ADRENO: RCG snapshot %s cmd=%#x cfg=%#x gx=%#x domain=%#x bcr=%#x gfx3d_cbcr=%#x cx_gfx3d=%#x pll_mode=%#x pll_user=%#x opmode=%#x\n",
++	    stage, sweet_adreno_rd(base, SWEET_ADRENO_RCG_CMD),
++	    sweet_adreno_rd(base, SWEET_ADRENO_RCG_CFG),
++	    sweet_adreno_rd(base, SWEET_GPUCC_GX_GDSCR), sweet_adreno_rd(base, 0x1508u),
++	    sweet_adreno_rd(base, 0x1008u), sweet_adreno_rd(base, SWEET_ADRENO_GFX3D_CBCR),
++	    sweet_adreno_rd(base, SWEET_ADRENO_CX_GFX3D), sweet_adreno_rd(base, SWEET_ADRENO_PLL),
++	    sweet_adreno_rd(base, 0x0cu), sweet_adreno_rd(base, SWEET_ADRENO_PLL_OPMODE));
 +}
 +
 +static void
@@ -483,6 +495,7 @@
 +		sweet_adreno_thread_exit();
 +		return;
 +	}
++	sweet_adreno_rcg_snapshot(cc, "PLL0 select committed");
 +	/* Force-enable (CLK_RCG2 set_force_enable) and poll root status. */
 +	sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
 +	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) | SWEET_ADRENO_RCG_ROOT_EN);
@@ -497,6 +510,7 @@
 +	 */
 +	bool root_ok = sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD,
 +	    SWEET_ADRENO_RCG_ROOT_OFF, false, 200, "RCG root-on (pre-GX, expected to fail)");
++	sweet_adreno_rcg_snapshot(cc, "PLL0 root attempt before GX");
 +	uint32_t rcg_source = 1u;
 +	uint32_t gxr = sweet_adreno_rd(cc, SWEET_GPUCC_GX_GDSCR);
 +	IOLog("SWEET ADRENO: GX GDSCR=%#x bcr=%#x domain=%#x root-on=%d; enabling GX GDSC\n",
@@ -530,8 +544,10 @@
 +	IOLog("SWEET ADRENO: GX GDSC on: GDSCR=%#x domain=%#x rcg cmd=%#x cfg=%#x\n",
 +	    sweet_adreno_rd(cc, SWEET_GPUCC_GX_GDSCR), sweet_adreno_rd(cc, 0x1508u),
 +	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD), sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG));
++	sweet_adreno_rcg_snapshot(cc, "GX power-up complete");
 +	root_ok = sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD, SWEET_ADRENO_RCG_ROOT_OFF,
 +	    false, 200, "RCG root-on after GX");
++	sweet_adreno_rcg_snapshot(cc, "PLL0 root attempt after GX");
 +	if (!root_ok) {
 +		IOLog("SWEET ADRENO: re-arming PLL0 RCG after GX power-up\n");
 +		uint32_t cmd = sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD);
@@ -553,6 +569,7 @@
 +		    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) | SWEET_ADRENO_RCG_ROOT_EN);
 +		root_ok = sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD,
 +		    SWEET_ADRENO_RCG_ROOT_OFF, false, 1000, "RCG root-on (PLL0 re-arm after GX)");
++		sweet_adreno_rcg_snapshot(cc, "PLL0 re-arm result");
 +	}
 +
 +	if (!root_ok) {
@@ -581,6 +598,7 @@
 +		    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) | SWEET_ADRENO_RCG_ROOT_EN);
 +		root_ok = sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD,
 +		    SWEET_ADRENO_RCG_ROOT_OFF, false, 1000, "RCG root-on (TCXO after GX)");
++		sweet_adreno_rcg_snapshot(cc, "TCXO retry result");
 +		if (root_ok) {
 +			rcg_source = 0u;
 +		}
@@ -638,7 +656,7 @@
  class SweetAdrenoProbe : public IOService {
  	OSDeclareDefaultStructors(SweetAdrenoProbe);
  
-@@ -100,6 +510,9 @@
+@@ -100,6 +528,9 @@
  	uint32_t probe = 0;
  	if (PE_parse_boot_argn("sweetadreno", &probe, sizeof(probe)) && probe != 0) {
  		sweet_adreno_power_probe();

@@ -2,7 +2,7 @@ diff --git a/iokit/Kernel/arm/SweetGPUPower.cpp b/iokit/Kernel/arm/SweetGPUPower
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetGPUPower.cpp
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,315 @@
 +/*
 + * SweetGPUPower: first hardware step toward the Adreno 618, a reversible
 + * power-up of the GPU's CX domain. Matches the same /arm-io kgsl-3d0 node as
@@ -190,6 +190,7 @@ new file mode 100644
 +	bool cxOn = false;
 +	bool clocksOk = true;       /* every clock the register reads below depend on is running */
 +	uint32_t v;
++	uint32_t cxGdscrInitial;
 +
 +	fGcc = mapWin(SWG_GCC_PA, SWG_GCC_SIZE);
 +	fCc = mapWin(SWG_GPUCC_PA, SWG_WIN);
@@ -221,6 +222,7 @@ new file mode 100644
 +		return;
 +	}
 +	cxOn = (v & SWG_PWR_ON) != 0;
++	cxGdscrInitial = v;
 +
 +	/* 3 CX GDSC */
 +	if (cxOn) {
@@ -295,7 +297,10 @@ new file mode 100644
 +		}
 +	}
 +	if (cxRequested) {
-+		swg_wr(fCc, SWG_CX_GDSCR, swg_rd(fCc, SWG_CX_GDSCR) | SWG_SW_COLLAPSE);
++		uint32_t restore = swg_rd(fCc, SWG_CX_GDSCR);
++		restore = (restore & ~SWG_CLK_DIS_WAIT) |
++		    (cxGdscrInitial & SWG_CLK_DIS_WAIT) | SWG_SW_COLLAPSE;
++		swg_wr(fCc, SWG_CX_GDSCR, restore);
 +		IODelay(10);
 +	}
 +	IOLog("SWEET GPU: done, final cx_gdscr=%08x gx_gdscr=%08x\n", swg_rd(fCc, SWG_CX_GDSCR),

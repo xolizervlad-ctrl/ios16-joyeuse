@@ -234,7 +234,7 @@
  #define SWEET_GPUCC_GX_GDSCR    0x100cu
  #define SWEET_GPUCC_CX_GDSCR    0x106cu
  #define SWEET_GPUCC_AHB_CLK     0x1078u
-@@ -66,6 +79,458 @@
+@@ -66,6 +79,476 @@
  	    cx, (cx >> 31) ? "power on" : "power off", ahb);
  }
  
@@ -301,6 +301,7 @@
 +#define SWEET_ADRENO_PLL_OPMODE  0x002cu
 +#define SWEET_ADRENO_RCG_CMD     0x101cu
 +#define SWEET_ADRENO_RCG_CFG     0x1020u
++#define SWEET_GPUCC_RBBMTIMER_CLK 0x109cu /* GPU_CC_CXO_CLK, KGSL rbbmtimer_clk */
 +#define SWEET_ADRENO_GFX3D_CBCR  0x1054u
 +#define SWEET_ADRENO_CX_GFX3D    0x10a4u
 +#define SWEET_ADRENO_RBBM_VERSION 0x40u
@@ -437,6 +438,23 @@
 +		sweet_adreno_thread_exit();
 +		return;
 +	}
++
++	/*
++	 * KGSL enables GPU_CC_CXO_CLK (rbbmtimer_clk) before core_clk and
++	 * before the GX GDSC. Keep this CXO branch on through the test to match
++	 * that dependency ordering; it is not GPU-core MMIO.
++	 */
++	uint32_t rbbmtimer = sweet_adreno_rd(cc, SWEET_GPUCC_RBBMTIMER_CLK);
++	IOLog("SWEET ADRENO: RBBM timer CBCR before=%#x\n", rbbmtimer);
++	sweet_adreno_wr(cc, SWEET_GPUCC_RBBMTIMER_CLK, rbbmtimer | 1u);
++	delay(10);
++	if (!sweet_adreno_poll(cc, SWEET_GPUCC_RBBMTIMER_CLK,
++	    SWEET_CBCR_CLK_OFF, false, 1000, "RBBM timer clock-on")) {
++		sweet_adreno_thread_exit();
++		return;
++	}
++	IOLog("SWEET ADRENO: RBBM timer CBCR on=%#x\n",
++	    sweet_adreno_rd(cc, SWEET_GPUCC_RBBMTIMER_CLK));
 +
 +	/*
 +	 * Isolate the RCG and always-on TCXO path before PLL/GX changes. This

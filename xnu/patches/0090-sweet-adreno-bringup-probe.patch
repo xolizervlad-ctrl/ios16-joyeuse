@@ -234,7 +234,7 @@
  #define SWEET_GPUCC_GX_GDSCR    0x100cu
  #define SWEET_GPUCC_CX_GDSCR    0x106cu
  #define SWEET_GPUCC_AHB_CLK     0x1078u
-@@ -66,6 +79,557 @@
+@@ -66,6 +79,575 @@
  	    cx, (cx >> 31) ? "power on" : "power off", ahb);
  }
  
@@ -261,9 +261,10 @@
 + *      and CRC AHB branches (+0x1004/+0x107c) before requesting the RCG;
 + *      these are defined in the downstream GPUCC but are not KGSL device
 + *      clock-list entries. This checks distinct fabric prerequisites; it
-+ *      does not assert they are required. Then isolate the RCG by testing its
-+ *      TCXO parent before any PLL or GX GDSC writes; the root is disabled
-+ *      again afterward.
++ *      does not assert they are required. Every CBCR check requires both
++ *      enable bit 0 set and CLK_OFF bit 31 clear. Then isolate the RCG by
++ *      testing its TCXO parent before any PLL or GX GDSC writes; the root is
++ *      disabled again afterward.
 + *   4. gpu_cc_pll0 (fabia, 19.2 MHz xo): static gpu_cc_pll0_config of
 + *      gpucc-sdmmagpie.c (the driver bound to qcom,atoll-gpucc):
 + *      L=0x12(+4), CAL_L=0x3f(+8; FABIA_CAL_L_VAL offset receives the
@@ -351,6 +352,23 @@
 +	}
 +	IOLog("SWEET ADRENO: bring-up timeout: %s (reg %#x=%#x)\n",
 +	    what, off, sweet_adreno_rd(base, off));
++	return false;
++}
++
++static bool
++sweet_adreno_poll_cbcr_on(vm_offset_t base, uint32_t off, unsigned budget,
++    const char *what)
++{
++	while (budget-- != 0) {
++		uint32_t value = sweet_adreno_rd(base, off);
++		if ((value & 1u) != 0 && (value & SWEET_CBCR_CLK_OFF) == 0) {
++			return true;
++		}
++		delay(1);
++	}
++	uint32_t value = sweet_adreno_rd(base, off);
++	IOLog("SWEET ADRENO: %s failed: CBCR=%#x enable=%u clk_off=%u\n",
++	    what, value, value & 1u, (value & SWEET_CBCR_CLK_OFF) != 0);
 +	return false;
 +}
 +
@@ -460,8 +478,8 @@
 +	IOLog("SWEET ADRENO: GPUCC AHB before=%#x\n", ahb);
 +	sweet_adreno_wr(cc, SWEET_GPUCC_AHB_CLK, ahb | 1u);
 +	delay(10);
-+	if (!sweet_adreno_poll(cc, SWEET_GPUCC_AHB_CLK, SWEET_CBCR_CLK_OFF,
-+	    false, 1000, "GPUCC AHB clock-on")) {
++	if (!sweet_adreno_poll_cbcr_on(cc, SWEET_GPUCC_AHB_CLK,
++	    1000, "GPUCC AHB clock-on")) {
 +		sweet_adreno_thread_exit();
 +		return;
 +	}
@@ -474,8 +492,8 @@
 +	uint32_t cxo_aon = sweet_adreno_rd(cc, SWEET_GPUCC_CXO_AON_CLK);
 +	IOLog("SWEET ADRENO: GPUCC CXO AON CBCR before=%#x\n", cxo_aon);
 +	sweet_adreno_wr(cc, SWEET_GPUCC_CXO_AON_CLK, cxo_aon | 1u);
-+	if (!sweet_adreno_poll(cc, SWEET_GPUCC_CXO_AON_CLK,
-+	    SWEET_CBCR_CLK_OFF, false, 1000, "GPUCC CXO AON clock-on")) {
++	if (!sweet_adreno_poll_cbcr_on(cc, SWEET_GPUCC_CXO_AON_CLK,
++	    1000, "GPUCC CXO AON clock-on")) {
 +		sweet_adreno_thread_exit();
 +		return;
 +	}
@@ -485,8 +503,8 @@
 +	uint32_t crc_ahb = sweet_adreno_rd(cc, SWEET_GPUCC_CRC_AHB_CLK);
 +	IOLog("SWEET ADRENO: GPUCC CRC AHB CBCR before=%#x\n", crc_ahb);
 +	sweet_adreno_wr(cc, SWEET_GPUCC_CRC_AHB_CLK, crc_ahb | 1u);
-+	if (!sweet_adreno_poll(cc, SWEET_GPUCC_CRC_AHB_CLK,
-+	    SWEET_CBCR_CLK_OFF, false, 1000, "GPUCC CRC AHB clock-on")) {
++	if (!sweet_adreno_poll_cbcr_on(cc, SWEET_GPUCC_CRC_AHB_CLK,
++	    1000, "GPUCC CRC AHB clock-on")) {
 +		sweet_adreno_thread_exit();
 +		return;
 +	}
@@ -502,8 +520,8 @@
 +	IOLog("SWEET ADRENO: RBBM timer CBCR before=%#x\n", rbbmtimer);
 +	sweet_adreno_wr(cc, SWEET_GPUCC_RBBMTIMER_CLK, rbbmtimer | 1u);
 +	delay(10);
-+	if (!sweet_adreno_poll(cc, SWEET_GPUCC_RBBMTIMER_CLK,
-+	    SWEET_CBCR_CLK_OFF, false, 1000, "RBBM timer clock-on")) {
++	if (!sweet_adreno_poll_cbcr_on(cc, SWEET_GPUCC_RBBMTIMER_CLK,
++	    1000, "RBBM timer clock-on")) {
 +		sweet_adreno_thread_exit();
 +		return;
 +	}
@@ -518,8 +536,8 @@
 +	uint32_t ddr_gpu_axi = sweet_adreno_rd(gcc, SWEET_GCC_DDRSS_GPU_AXI_CLK);
 +	IOLog("SWEET ADRENO: DDRSS GPU AXI CBCR before=%#x\n", ddr_gpu_axi);
 +	sweet_adreno_wr(gcc, SWEET_GCC_DDRSS_GPU_AXI_CLK, ddr_gpu_axi | 1u);
-+	if (!sweet_adreno_poll(gcc, SWEET_GCC_DDRSS_GPU_AXI_CLK,
-+	    SWEET_CBCR_CLK_OFF, false, 1000, "DDRSS GPU AXI clock-on")) {
++	if (!sweet_adreno_poll_cbcr_on(gcc, SWEET_GCC_DDRSS_GPU_AXI_CLK,
++	    1000, "DDRSS GPU AXI clock-on")) {
 +		sweet_adreno_thread_exit();
 +		return;
 +	}
@@ -529,8 +547,8 @@
 +	uint32_t gpu_memnoc = sweet_adreno_rd(gcc, SWEET_GCC_GPU_MEMNOC_GFX_CLK);
 +	IOLog("SWEET ADRENO: GPU MEMNOC GFX CBCR before=%#x\n", gpu_memnoc);
 +	sweet_adreno_wr(gcc, SWEET_GCC_GPU_MEMNOC_GFX_CLK, gpu_memnoc | 1u);
-+	if (!sweet_adreno_poll(gcc, SWEET_GCC_GPU_MEMNOC_GFX_CLK,
-+	    SWEET_CBCR_CLK_OFF, false, 1000, "GPU MEMNOC GFX clock-on")) {
++	if (!sweet_adreno_poll_cbcr_on(gcc, SWEET_GCC_GPU_MEMNOC_GFX_CLK,
++	    1000, "GPU MEMNOC GFX clock-on")) {
 +		sweet_adreno_thread_exit();
 +		return;
 +	}

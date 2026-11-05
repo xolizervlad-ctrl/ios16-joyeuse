@@ -29,9 +29,8 @@ env:
 
 jobs:
   build:
-    # macos-14 still ships Xcode 15.x: its iig matches the xnu-8796 IORPC ABI
-    # (Xcode 16's iig emits IORPC.kernelContent, which this xnu lacks)
-    runs-on: macos-14
+    # Xcode 16's iig is supported by the local IORPC compatibility patch.
+    runs-on: macos-15
     timeout-minutes: 120
     permissions:
       contents: write
@@ -52,15 +51,16 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja
-          # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
-          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
-          sudo chmod +x /usr/local/bin/xcodes
+          brew install jq gum bash cmake ninja xcodes
           sw_vers
-          ls -d /Applications/Xcode*.app
-          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
-          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
-          sudo xcode-select -s "$XC"
+          DEVELOPER_DIR=$(xcode-select -p)
+          XCODE_VERSION=$(xcodebuild -version | awk '/^Xcode / { print $2; exit }')
+          XCODE_MAJOR=${XCODE_VERSION%%.*}
+          if [ "$XCODE_MAJOR" -lt 16 ]; then
+            echo "::error::Xcode 16 or newer is required for the IORPC compatibility patch; found $XCODE_VERSION."
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           xcodebuild -version
           xcrun --find iig
 

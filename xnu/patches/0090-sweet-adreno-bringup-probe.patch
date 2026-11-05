@@ -234,7 +234,7 @@
  #define SWEET_GPUCC_GX_GDSCR    0x100cu
  #define SWEET_GPUCC_CX_GDSCR    0x106cu
  #define SWEET_GPUCC_AHB_CLK     0x1078u
-@@ -66,6 +79,575 @@
+@@ -66,6 +79,669 @@
  	    cx, (cx >> 31) ? "power on" : "power off", ahb);
  }
  
@@ -257,14 +257,11 @@
 + *   3. gpu_cc_ahb_clk (GPUCC+0x1078) branch enable; poll CLK_OFF (bit 31)
 + *      until clear. Enable the KGSL-declared DDRSS GPU AXI (GCC+0x4452c)
 + *      and GPU MEMNOC GFX (GCC+0x7100c) interface clocks before the core
-+ *      clock, as in the downstream clock group. Also test the GPUCC CXO AON
-+ *      and CRC AHB branches (+0x1004/+0x107c) before requesting the RCG;
-+ *      these are defined in the downstream GPUCC but are not KGSL device
-+ *      clock-list entries. This checks distinct fabric prerequisites; it
-+ *      does not assert they are required. Every CBCR check requires both
-+ *      enable bit 0 set and CLK_OFF bit 31 clear. Then isolate the RCG by
-+ *      testing its TCXO parent before any PLL or GX GDSC writes; the root is
-+ *      disabled again afterward.
++ *      clock, as in the downstream clock group. Do not write the speculative
++ *      CXO AON/CRC AHB branches: they are not KGSL dependencies and the
++ *      device test showed their enable writes do not stick. Then isolate the
++ *      RCG by testing its TCXO parent before any PLL or GX GDSC writes; the
++ *      root is disabled again afterward.
 + *   4. gpu_cc_pll0 (fabia, 19.2 MHz xo): static gpu_cc_pll0_config of
 + *      gpucc-sdmmagpie.c (the driver bound to qcom,atoll-gpucc):
 + *      L=0x12(+4), CAL_L=0x3f(+8; FABIA_CAL_L_VAL offset receives the
@@ -310,8 +307,6 @@
 +#define SWEET_ADRENO_RCG_CMD     0x101cu
 +#define SWEET_ADRENO_RCG_CFG     0x1020u
 +#define SWEET_GPUCC_RBBMTIMER_CLK 0x109cu /* GPU_CC_CXO_CLK, KGSL rbbmtimer_clk */
-+#define SWEET_GPUCC_CXO_AON_CLK  0x1004u /* GPU_CC_CXO_AON_CLK */
-+#define SWEET_GPUCC_CRC_AHB_CLK  0x107cu /* GPU_CC_CRC_AHB_CLK */
 +#define SWEET_GCC_DDRSS_GPU_AXI_CLK 0x4452cu /* KGSL mem_clk */
 +#define SWEET_GCC_GPU_MEMNOC_GFX_CLK 0x7100cu /* KGSL mem_iface_clk */
 +#define SWEET_ADRENO_GFX3D_CBCR  0x1054u
@@ -330,6 +325,19 @@
 +#define SWEET_ADRENO_SW_OVERRIDE  (1u << 2)
 +#define SWEET_ADRENO_PWR_ON       (1u << 31)
 +#define SWEET_ADRENO_LOW_SVS      65u   /* DT vlvl: RPMH LOW_SVS 64 + offset 1 */
++#define SWEET_GCC_DEBUG_DIV       0x62000u
++#define SWEET_GCC_DEBUG_CBCR      0x62004u
++#define SWEET_GCC_DEBUG_MUX       0x62008u
++#define SWEET_GCC_XO_DIV4_CBCR    0x43008u
++#define SWEET_GCC_MEASURE_CTL     0x62024u
++#define SWEET_GCC_MEASURE_STATUS  0x62028u
++#define SWEET_GPUCC_DEBUG_MUX     0x1568u
++#define SWEET_GPUCC_DEBUG_DIV     0x10fcu
++#define SWEET_GPUCC_DEBUG_CBCR    0x1100u
++#define SWEET_MEASURE_DONE        (1u << 25)
++#define SWEET_MEASURE_RUN         (1u << 20)
++#define SWEET_MEASURE_SHORT_TICKS 0x1000u
++#define SWEET_MEASURE_FULL_TICKS  0x10000u
 +
 +static inline void
 +sweet_adreno_wr(vm_offset_t base, uint32_t off, uint32_t value)
@@ -370,6 +378,113 @@
 +	IOLog("SWEET ADRENO: %s failed: CBCR=%#x enable=%u clk_off=%u\n",
 +	    what, value, value & 1u, (value & SWEET_CBCR_CLK_OFF) != 0);
 +	return false;
++}
++
++static bool
++sweet_adreno_measure_once(vm_offset_t gcc, uint32_t ticks, uint32_t *count)
++{
++	sweet_adreno_wr(gcc, SWEET_GCC_MEASURE_CTL, ticks);
++	bool ready = false;
++	for (unsigned i = 0; i < 100; ++i) {
++		if ((sweet_adreno_rd(gcc, SWEET_GCC_MEASURE_STATUS) &
++		    SWEET_MEASURE_DONE) == 0) {
++			ready = true;
++			break;
++		}
++		delay(1);
++	}
++	if (!ready) {
++		return false;
++	}
++
++	sweet_adreno_wr(gcc, SWEET_GCC_MEASURE_CTL, ticks | SWEET_MEASURE_RUN);
++	ready = false;
++	for (unsigned i = 0; i < 100; ++i) {
++		if ((sweet_adreno_rd(gcc, SWEET_GCC_MEASURE_STATUS) &
++		    SWEET_MEASURE_DONE) != 0) {
++			ready = true;
++			break;
++		}
++		delay(1);
++	}
++	if (!ready) {
++		sweet_adreno_wr(gcc, SWEET_GCC_MEASURE_CTL, ticks);
++		return false;
++	}
++
++	*count = sweet_adreno_rd(gcc, SWEET_GCC_MEASURE_STATUS) & 0x1ffffffu;
++	sweet_adreno_wr(gcc, SWEET_GCC_MEASURE_CTL, ticks);
++	return true;
++}
++
++/*
++ * Measure the GFX3D branch output using Joyeuse's downstream debugcc-atoll
++ * mux. This follows the hardware-counter check used by other Adreno ports,
++ * but uses Joyeuse's own selectors and bounded counter waits. It does not
++ * measure the RCG source directly or authorize GPU-core MMIO.
++ */
++static bool
++sweet_adreno_measure_gfx3d(vm_offset_t gcc, vm_offset_t cc)
++{
++	const uint32_t saved_branch = sweet_adreno_rd(cc, SWEET_ADRENO_GFX3D_CBCR);
++	const uint32_t saved_gpu_mux = sweet_adreno_rd(cc, SWEET_GPUCC_DEBUG_MUX);
++	const uint32_t saved_gpu_div = sweet_adreno_rd(cc, SWEET_GPUCC_DEBUG_DIV);
++	const uint32_t saved_gpu_debug_cbcr = sweet_adreno_rd(cc, SWEET_GPUCC_DEBUG_CBCR);
++	const uint32_t saved_gcc_mux = sweet_adreno_rd(gcc, SWEET_GCC_DEBUG_MUX);
++	const uint32_t saved_gcc_div = sweet_adreno_rd(gcc, SWEET_GCC_DEBUG_DIV);
++	const uint32_t saved_gcc_debug_cbcr = sweet_adreno_rd(gcc, SWEET_GCC_DEBUG_CBCR);
++	const uint32_t saved_xo_div4 = sweet_adreno_rd(gcc, SWEET_GCC_XO_DIV4_CBCR);
++	const uint32_t saved_measure_ctl = sweet_adreno_rd(gcc, SWEET_GCC_MEASURE_CTL);
++	uint32_t short_count = 0, full_count = 0;
++	bool measured = false;
++
++	if ((saved_measure_ctl & SWEET_MEASURE_RUN) != 0) {
++		IOLog("SWEET ADRENO: frequency counter already active; refusing measurement\n");
++		return false;
++	}
++
++	/* GPUCC debugcc-atoll: internal selector 0xc, divide by 2. */
++	sweet_adreno_wr(cc, SWEET_GPUCC_DEBUG_MUX,
++	    (saved_gpu_mux & ~0xffu) | 0xcu);
++	sweet_adreno_wr(cc, SWEET_GPUCC_DEBUG_DIV,
++	    (saved_gpu_div & ~0x3u) | 1u);
++	/* GCC debugcc-atoll: GPUCC debug output selector 0x144, divide by 4. */
++	sweet_adreno_wr(gcc, SWEET_GCC_DEBUG_MUX,
++	    (saved_gcc_mux & ~0x3ffu) | 0x144u);
++	sweet_adreno_wr(gcc, SWEET_GCC_DEBUG_DIV,
++	    (saved_gcc_div & ~0xfu) | 3u);
++
++	/* The GFX3D branch was already confirmed as disabled; gate it for metering. */
++	sweet_adreno_wr(cc, SWEET_ADRENO_GFX3D_CBCR, saved_branch | 1u);
++	sweet_adreno_wr(cc, SWEET_GPUCC_DEBUG_CBCR, saved_gpu_debug_cbcr | 1u);
++	sweet_adreno_wr(gcc, SWEET_GCC_DEBUG_CBCR, saved_gcc_debug_cbcr | 1u);
++	sweet_adreno_wr(gcc, SWEET_GCC_XO_DIV4_CBCR, saved_xo_div4 | 1u);
++
++	if (!sweet_adreno_poll_cbcr_on(cc, SWEET_ADRENO_GFX3D_CBCR, 1000,
++	    "GFX3D measurement branch")) {
++		IOLog("SWEET ADRENO: GFX3D branch did not turn on; counter skipped\n");
++	} else if (sweet_adreno_measure_once(gcc, SWEET_MEASURE_SHORT_TICKS,
++	    &short_count) &&
++	    sweet_adreno_measure_once(gcc, SWEET_MEASURE_FULL_TICKS, &full_count)) {
++		measured = true;
++	}
++
++	/* Stop any partial measurement and restore the exact prior clock state. */
++	sweet_adreno_wr(gcc, SWEET_GCC_MEASURE_CTL, saved_measure_ctl);
++	sweet_adreno_wr(gcc, SWEET_GCC_XO_DIV4_CBCR, saved_xo_div4);
++	sweet_adreno_wr(gcc, SWEET_GCC_DEBUG_CBCR, saved_gcc_debug_cbcr);
++	sweet_adreno_wr(cc, SWEET_GPUCC_DEBUG_CBCR, saved_gpu_debug_cbcr);
++	sweet_adreno_wr(gcc, SWEET_GCC_DEBUG_MUX, saved_gcc_mux);
++	sweet_adreno_wr(gcc, SWEET_GCC_DEBUG_DIV, saved_gcc_div);
++	sweet_adreno_wr(cc, SWEET_GPUCC_DEBUG_MUX, saved_gpu_mux);
++	sweet_adreno_wr(cc, SWEET_GPUCC_DEBUG_DIV, saved_gpu_div);
++	sweet_adreno_wr(cc, SWEET_ADRENO_GFX3D_CBCR, saved_branch);
++
++	IOLog("SWEET ADRENO: GFX3D frequency counts short=%#x full=%#x measured=%d counts_differ=%d; RCG cmd=%#x\n",
++	    short_count, full_count, measured,
++	    measured && short_count != full_count,
++	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD));
++	return measured;
 +}
 +
 +static void
@@ -483,33 +598,6 @@
 +		sweet_adreno_thread_exit();
 +		return;
 +	}
-+
-+	/*
-+	 * GPUCC also exposes always-on CXO and CRC AHB branches. Linux's
-+	 * controller defines these separately from KGSL's named device clocks;
-+	 * enable them only for this bounded root-clock prerequisite test.
-+	 */
-+	uint32_t cxo_aon = sweet_adreno_rd(cc, SWEET_GPUCC_CXO_AON_CLK);
-+	IOLog("SWEET ADRENO: GPUCC CXO AON CBCR before=%#x\n", cxo_aon);
-+	sweet_adreno_wr(cc, SWEET_GPUCC_CXO_AON_CLK, cxo_aon | 1u);
-+	if (!sweet_adreno_poll_cbcr_on(cc, SWEET_GPUCC_CXO_AON_CLK,
-+	    1000, "GPUCC CXO AON clock-on")) {
-+		sweet_adreno_thread_exit();
-+		return;
-+	}
-+	IOLog("SWEET ADRENO: GPUCC CXO AON CBCR on=%#x\n",
-+	    sweet_adreno_rd(cc, SWEET_GPUCC_CXO_AON_CLK));
-+
-+	uint32_t crc_ahb = sweet_adreno_rd(cc, SWEET_GPUCC_CRC_AHB_CLK);
-+	IOLog("SWEET ADRENO: GPUCC CRC AHB CBCR before=%#x\n", crc_ahb);
-+	sweet_adreno_wr(cc, SWEET_GPUCC_CRC_AHB_CLK, crc_ahb | 1u);
-+	if (!sweet_adreno_poll_cbcr_on(cc, SWEET_GPUCC_CRC_AHB_CLK,
-+	    1000, "GPUCC CRC AHB clock-on")) {
-+		sweet_adreno_thread_exit();
-+		return;
-+	}
-+	IOLog("SWEET ADRENO: GPUCC CRC AHB CBCR on=%#x\n",
-+	    sweet_adreno_rd(cc, SWEET_GPUCC_CRC_AHB_CLK));
 +
 +	/*
 +	 * KGSL enables GPU_CC_CXO_CLK (rbbmtimer_clk) before core_clk and
@@ -759,7 +847,13 @@
 +	}
 +
 +	if (!root_ok) {
-+		IOLog("SWEET ADRENO: RCG root still off after GX/PLL0/TCXO; aborted before GPU access\n");
++		IOLog("SWEET ADRENO: RCG root still off; measuring GFX3D branch output before abort\n");
++		(void)sweet_adreno_measure_gfx3d(gcc, cc);
++		root_ok = (sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) &
++		    SWEET_ADRENO_RCG_ROOT_OFF) == 0;
++	}
++	if (!root_ok) {
++		IOLog("SWEET ADRENO: RCG root still off after counter check; aborted before GPU access\n");
 +		sweet_adreno_thread_exit();
 +		return;
 +	}

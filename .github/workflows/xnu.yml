@@ -16,9 +16,6 @@ on:
         description: make -k (collect all compile errors in one run)
         default: "true"
 
-permissions:
-  contents: write
-
 concurrency:
   group: xnu-${{ github.ref }}
   cancel-in-progress: true
@@ -36,6 +33,8 @@ jobs:
     # (Xcode 16's iig emits IORPC.kernelContent, which this xnu lacks)
     runs-on: macos-14
     timeout-minutes: 120
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -66,11 +65,34 @@ jobs:
           xcrun --find iig
 
       - name: Build
+        id: build
         working-directory: dxb
         env:
           # keep going after errors so one run reports every compile failure
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
         run: bash build.sh
+
+      - name: Package build tree for local compiles
+        if: always()
+        run: |
+          # Generated headers, config option headers, mig output and the patched
+          # source: enough to re-run any single compile command from the log locally.
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
+          mkdir -p sdk-kernel-platform
+          cp -R "$SDK/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform" sdk-kernel-platform/ || true
+          tar czf buildtree.tgz \
+            --exclude='*.o' --exclude='*.cpo' --exclude='*.a' --exclude='*.dSYM' --exclude='*.unstripped' \
+            --exclude='kernel.development.*' --exclude='.git' \
+            -C dxb build/xnu.obj fakeroot/usr/local/include xnu \
+            -C .. sdk-kernel-platform
+          ls -la buildtree.tgz
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xnu-buildtree
+          path: buildtree.tgz
+          retention-days: 7
 
       - name: Inspect closed KDK support libs
         if: always()
@@ -88,29 +110,54 @@ jobs:
         if: always()
         run: |
           mkdir -p out
-          rsync -a --exclude='*.dSYM' --exclude='*.unstripped' dxb/fakeroot/System/Library/Kernels/ out/ 2>/dev/null || true
+          cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
           ls -la out
-          (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
+          kernel=$(find out -maxdepth 1 -type f -name 'kernel.*' ! -name '*.unstripped' -print -quit)
+          if [ -n "$kernel" ]; then
+            shasum -a 256 "$kernel" > out/SHA256SUMS
+          fi
 
-      - name: Publish kernel as a GitHub Release (not limited by artifact quota)
-        if: always()
+      - name: Publish kernel release
+        if: always() && steps.build.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ls out/kernel.development.* >/dev/null 2>&1; then
-            tag="kernel-${{ github.run_id }}"
-            gh release create "$tag" out/kernel.development.sweet out/SHA256SUMS \
-              --repo "$GITHUB_REPOSITORY" --title "xnu kernel $tag" \
-              --notes "Built by workflow run ${{ github.run_id }}" || true
-          else
-            echo "No kernel.development.* produced; build failed."
+          set -euo pipefail
+          kernel=$(find out -maxdepth 1 -type f -name 'kernel.*' ! -name '*.unstripped' -print -quit)
+          if [ -z "$kernel" ]; then
+            echo "::error::Build succeeded but no kernel binary was collected."
+            exit 1
           fi
+          if [ ! -s out/SHA256SUMS ]; then
+            echo "::error::Kernel checksum file is missing or empty."
+            exit 1
+          fi
+
+          tag="kernel-${GITHUB_RUN_ID}"
+          for attempt in 1 2 3 4 5; do
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              if gh release upload "$tag" "$kernel" out/SHA256SUMS \
+                --repo "$GITHUB_REPOSITORY" --clobber; then
+                echo "Published kernel assets to existing release $tag"
+                exit 0
+              fi
+            elif gh release create "$tag" "$kernel" out/SHA256SUMS \
+              --repo "$GITHUB_REPOSITORY" --title "xnu kernel $tag" \
+              --notes "Built by workflow run $GITHUB_RUN_ID"; then
+              echo "Created release $tag with kernel assets"
+              exit 0
+            fi
+
+            echo "Release publish attempt $attempt/5 failed; retrying."
+            sleep $((attempt * 10))
+          done
+
+          echo "::error::Failed to publish kernel release $tag after 5 attempts."
+          exit 1
 
       - uses: actions/upload-artifact@v4
         if: always()
-        continue-on-error: true
         with:
           name: xnu-kernel
           path: out/
           if-no-files-found: warn
-          retention-days: 1

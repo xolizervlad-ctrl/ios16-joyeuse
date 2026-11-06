@@ -234,7 +234,7 @@
  #define SWEET_GPUCC_GX_GDSCR    0x100cu
  #define SWEET_GPUCC_CX_GDSCR    0x106cu
  #define SWEET_GPUCC_AHB_CLK     0x1078u
-@@ -66,6 +79,669 @@
+@@ -66,6 +79,675 @@
  	    cx, (cx >> 31) ? "power on" : "power off", ahb);
  }
  
@@ -862,12 +862,18 @@
 +	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG),
 +	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD));
 +
-+	/* Step 6: gx_gfx3d branch (no halt poll). */
++	/* Step 6: gx_gfx3d branch with a bounded halt poll. */
 +	IOLog("SWEET ADRENO: gx_gfx3d cbc before=%#x (cx_gfx3d=%#x)\n",
 +	    sweet_adreno_rd(cc, SWEET_ADRENO_GFX3D_CBCR), sweet_adreno_rd(cc, SWEET_ADRENO_CX_GFX3D));
 +	sweet_adreno_wr(cc, SWEET_ADRENO_GFX3D_CBCR,
 +	    sweet_adreno_rd(cc, SWEET_ADRENO_GFX3D_CBCR) | 1u);
 +	delay(10);
++	if (!sweet_adreno_poll_cbcr_on(cc, SWEET_ADRENO_GFX3D_CBCR, 1000,
++	    "GFX3D core branch")) {
++		IOLog("SWEET ADRENO: GFX3D branch stayed off; aborted before GPU MMIO\n");
++		sweet_adreno_thread_exit();
++		return;
++	}
 +	IOLog("SWEET ADRENO: gx_gfx3d cbc after=%#x\n",
 +	    sweet_adreno_rd(cc, SWEET_ADRENO_GFX3D_CBCR));
 +

@@ -1,0 +1,187 @@
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -15,6 +15,7 @@
+ #include <libkern/c++/OSCollectionIterator.h>
+ #include <pexpert/pexpert.h>
+ #include "SweetBatteryProfile.h"
++#include "SweetBatterySched.h"
+ /* bsd/dev/sweet_spmi.c */
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+@@ -38,7 +39,9 @@ private:
+ 	int fSdamTemp;          /* Android's last saved temperature, dC, diagnostic only (stale) */
+ 	unsigned fTempBand;     /* from CHGR status 7: 0 normal 1 soft cold 2 soft hot 3 too cold 4 too hot */
+ 	bool fSocFromProfile;
++	struct sweetbat_sched fSched;   /* fast charger-state tick, see SweetBatterySched.h */
+ 	void readSdam(void);
++	bool readSignature(uint32_t *sig);
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+ 	void publish(unsigned percent, unsigned mv, int ma, bool external,
+@@ -67,6 +70,7 @@ SweetBattery::init(OSDictionary *dictionary)
+ 	fRbatMohm = fSdamSoc = fTempBand = 0;
+ 	fSdamTemp = 0;
+ 	fSocFromProfile = false;
++	sweetbat_sched_init(&fSched);
+ 	if (dictionary) {
+ 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
+ 		if (!it) {
+@@ -285,17 +289,47 @@ SweetBattery::poll(void)
+ 	const bool discharging = currentValid && !charging && dischargeMa > 20;
+ 	fSocPrev = full ? 10000 : sweetbat_filter(fSocPrev, raw, charging, discharging, 200);
+ 	fSocFromProfile = true;
++	/* Diagnostics for tuning: one line per full measurement (30 s, or at once on a charger/USB change). */
++	IOLog("SWEET BATTERY: poll %umV %dmA(valid=%d) ocv=%u.%umV raw=%d.%02d%% shown=%d.%02d%% ext=%d cap=%d chg=%d full=%d state=%u band=%u rbat=%u\n",
++	    mv, ma, currentValid, ocv / 10, ocv % 10, raw / 100, raw % 100, fSocPrev / 100, fSocPrev % 100,
++	    external, capable, charging, full, state, fTempBand, fRbatMohm);
+ 	publish((unsigned)((fSocPrev + 50) / 100), mv, ma, external, capable,
+ 	    charging, full, true, currentValid);
+ }
+ 
++/* Cheap fingerprint of every input that decides external/capable/charging/full: five single-byte
++ * observer reads. A failed read returns false and is never treated as a change. */
++bool
++SweetBattery::readSignature(uint32_t *sig)
++{
++	uint8_t usb, path, charger, error, temperature;
++	if (!fReal || sweet_spmi_read(0, 0x1310, &usb) || sweet_spmi_read(0, 0x110b, &path) ||
++	    sweet_spmi_read(0, 0x1006, &charger) || sweet_spmi_read(0, 0x1007, &error) ||
++	    sweet_spmi_read(0, 0x100d, &temperature)) {
++		return false;
++	}
++	*sig = (uint32_t)(usb & 0x10u) | ((uint32_t)(path & 0x51u) << 8) |
++	    ((uint32_t)(charger & 7u) << 16) | ((uint32_t)(error & 2u) << 20) |
++	    ((uint32_t)(temperature & 0x3cu) << 24);
++	return true;
++}
++
+ void
+ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+ 	if (self && self->fRunning) {
+-		self->poll();
+-		sender->setTimeoutMS(30000);
++		uint32_t sig = 0;
++		int changed = 0;
++		const bool sigOk = self->readSignature(&sig);
++		const uint32_t before = self->fSched.sig;
++		if (sweetbat_sched_tick(&self->fSched, sigOk, sig, &changed)) {
++			if (changed) {
++				IOLog("SWEET BATTERY: charger/USB state changed (%08x -> %08x), polling now\n", before, sig);
++			}
++			self->poll();
++		}
++		sender->setTimeoutMS(SWEETBAT_TICK_MS);
+ 	}
+ }
+ 
+@@ -313,13 +347,19 @@ SweetBattery::start(IOService *provider)
+ 	}
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
++	{
++		uint32_t sig0 = 0;
++		if (readSignature(&sig0)) {
++			sweetbat_sched_seed(&fSched, sig0);
++		}
++	}
+ 	if (fReal) {
+ 		fLoop = IOWorkLoop::workLoop();
+ 		fTimer = IOTimerEventSource::timerEventSource(this, &SweetBattery::timerFired);
+ 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+ 			fTimerAdded = true;
+ 			fRunning = true;
+-			fTimer->setTimeoutMS(30000);
++			fTimer->setTimeoutMS(SWEETBAT_TICK_MS);
+ 		} else {
+ 			fReal = false;
+ 			poll();
+diff --git a/iokit/Kernel/arm/SweetBatterySched.h b/iokit/Kernel/arm/SweetBatterySched.h
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetBatterySched.h
+@@ -0,0 +1,82 @@
++/*
++ * SweetBatterySched.h: poll scheduling for SweetBattery (pure logic, no kernel dependencies;
++ * tools/test-battery-sched.cpp exercises it on the host).
++ *
++ * Problem fixed: the charger state used to be read only every 30 s, so plugging or unplugging
++ * the cable showed up to 30 s late. Now a cheap "signature" of the charger/USB/temperature-limit
++ * state is checked every tick (SWEETBAT_TICK_MS). A change triggers a full measurement at once
++ * and two follow-ups (the charger state and the current settle over a few seconds); otherwise a
++ * full measurement still runs every SWEETBAT_FULL_TICKS ticks. At most one full poll per tick,
++ * so a flickering input cannot cause a poll storm.
++ */
++#ifndef SWEET_BATTERY_SCHED_H
++#define SWEET_BATTERY_SCHED_H
++
++#define SWEETBAT_TICK_MS        1000u
++#define SWEETBAT_FULL_TICKS     30u     /* periodic full poll */
++#define SWEETBAT_FOLLOW1_TICKS  3u      /* after a change */
++#define SWEETBAT_FOLLOW2_TICKS  10u
++
++struct sweetbat_sched {
++	uint32_t sig;           /* last charger/USB signature */
++	unsigned sigValid;
++	unsigned sinceFull;     /* ticks since the last full poll */
++	unsigned follow1;       /* countdown to the first follow-up poll, 0 = none */
++	unsigned follow2;
++};
++
++static inline void
++sweetbat_sched_init(struct sweetbat_sched *s)
++{
++	s->sig = 0;
++	s->sigValid = 0;
++	s->sinceFull = 0;
++	s->follow1 = 0;
++	s->follow2 = 0;
++}
++
++/* Remember the signature without treating it as a change (used for the first sample). */
++static inline void
++sweetbat_sched_seed(struct sweetbat_sched *s, uint32_t sig)
++{
++	s->sig = sig;
++	s->sigValid = 1;
++}
++
++/*
++ * One tick. sigOk = 0 when the signature could not be read (never counts as a change).
++ * Returns 1 when a full poll is due; *changed is set when the signature changed.
++ */
++static inline int
++sweetbat_sched_tick(struct sweetbat_sched *s, int sigOk, uint32_t sig, int *changed)
++{
++	int poll = 0;
++
++	*changed = 0;
++	s->sinceFull++;
++	if (s->follow1 != 0 && --s->follow1 == 0) {
++		poll = 1;
++	}
++	if (s->follow2 != 0 && --s->follow2 == 0) {
++		poll = 1;
++	}
++	if (sigOk) {
++		if (s->sigValid && sig != s->sig) {
++			*changed = 1;
++			poll = 1;
++			s->follow1 = SWEETBAT_FOLLOW1_TICKS;
++			s->follow2 = SWEETBAT_FOLLOW2_TICKS;
++		}
++		s->sig = sig;
++		s->sigValid = 1;
++	}
++	if (s->sinceFull >= SWEETBAT_FULL_TICKS) {
++		poll = 1;
++	}
++	if (poll) {
++		s->sinceFull = 0;
++	}
++	return poll;
++}
++
++#endif /* SWEET_BATTERY_SCHED_H */

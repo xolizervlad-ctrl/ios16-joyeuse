@@ -7943,10 +7943,10 @@ index 0000000..c229b89
 +}
 diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
 new file mode 100644
-index 0000000..cdb9153
+index 0000000..b60cdc9
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
-@@ -0,0 +1,647 @@
+@@ -0,0 +1,661 @@
 +/* SPDX-License-Identifier: MIT
 + * IOKit transport for the real NativeAdreno ABI. One compositor connection,
 + * one resource gate, synchronous quiescence before VM edits/cache publication.
@@ -7976,6 +7976,7 @@ index 0000000..cdb9153
 +extern "C" volatile uint64_t native_adreno_import_sync_below;
 +extern "C" void sweet_native_adreno_fault_report(const char *why);
 +extern "C" volatile uint32_t native_adreno_pool_stats[8];
++extern "C" int sweet_panic_restart_armed(void);   // SweetPower.cpp
 +namespace {
 +struct Backend {
 + NativeAdrenoVm *vm=nullptr;
@@ -7993,12 +7994,13 @@ index 0000000..cdb9153
 + bool present_swap_fence=false;   // sweetpresentfence=1: wait for the SwapEnd-time fence
 + bool wait_unlocked=true;   // sweetwaitlock=1: WaitFence spins with the lock held, as before 0144
 + /* Slot 0 is backboardd's original window. Extra slots are separate 256 MiB
-+  * windows of the same 2 GiB arena above it, each with its own queue range,
++  * windows of the same 2 GiB arena above it, each with its own queue range
++ * (joyeuse: from 0x80000000; the kernel's SQE, ring and fence live at 0x70000000),
 +  * so one client's IOVAs can never collide with another's. */
 + bool slot_open[4]={false,false,false,false};
 + unsigned extra_slots=3;
 +} backend;
-+enum : uint64_t {ExtraWindowStart=0x70000000,ExtraWindowBytes=0x10000000};
++enum : uint64_t {ExtraWindowStart=0x80000000,ExtraWindowBytes=0x10000000};
 +/* Processes that receive a Metal device besides backboardd. AegirPoster (the
 + * configured iOS 16 wallpaper) aborts without one; sweetm2extra=0 disables. */
 +bool extra_client(const char *name)
@@ -8067,6 +8069,13 @@ index 0000000..cdb9153
 +{
 + if(!__atomic_load_n(&presentation_ready,__ATOMIC_ACQUIRE) || !backend.cpu_present)return 0;
 + const uint64_t began=backend.clock.now_us(backend.clock.cookie);
++ // A lost GPU cannot draw again in this boot: the panel stays black with its
++ // backlight on. After 10 s of that, restart (sweetpanicboot=1) instead.
++ static uint64_t lost_since=0;
++ if(!backend.lost)lost_since=0;
++ else if(!lost_since)lost_since=began?began:1;
++ else if(began-lost_since>10000000 && sweet_panic_restart_armed())
++  panic("SWEET RENDER: GPU lost, no picture for 10 s (last submit %s)",last_submitter);
 + static unsigned presents=0;
 + if(backend.present_locked) {
 +  IOLockLock(backend.lock);
@@ -8221,7 +8230,12 @@ index 0000000..cdb9153
 + if(!error)error=core_->attachTimer(&backend.timer);
 + if(!error)error=core_->attachStatus(&backend.status);
 + if(!error)error=core_->attachDeviceInfo(&info_);
-+ if(error) {if(core_->close()!=kIOReturnSuccess)backend.lost=true;return false;}
++ if(error) {
++  const IOReturn closed=core_->close();
++  IOLog("SWEET RENDER: client mount slot=%u failed %#x close=%#x\n",slot,error,closed);
++  if(closed!=kIOReturnSuccess)backend.lost=true;
++  return false;
++ }
 + mounted_=true;return true;
 +}
 +IOReturn AGXAccelerator::newUserClient(task_t task,void *securityID,UInt32 type,
@@ -8866,7 +8880,7 @@ index 0000000..6095c21
 + return 0;
 +}
 diff --git a/iokit/Kernel/arm/SweetPower.cpp b/iokit/Kernel/arm/SweetPower.cpp
-index 3ae90c9..e1c9b1a 100644
+index 3ae90c9..48fb126 100644
 --- a/iokit/Kernel/arm/SweetPower.cpp
 +++ b/iokit/Kernel/arm/SweetPower.cpp
 @@ -14,8 +14,14 @@
@@ -8919,7 +8933,7 @@ index 3ae90c9..e1c9b1a 100644
  
  static inline uint64_t
  sweet_smc(uint64_t fn, uint64_t a1)
-@@ -58,6 +70,76 @@ sweet_smc(uint64_t fn, uint64_t a1)
+@@ -58,6 +70,82 @@ sweet_smc(uint64_t fn, uint64_t a1)
  	return x0;
  }
  
@@ -8964,6 +8978,12 @@ index 3ae90c9..e1c9b1a 100644
 +	}
 +}
 +
++extern "C" int
++sweet_panic_restart_armed(void)
++{
++	return sweet_panic_imem != NULL;
++}
++
 +static int
 +sweet_panic_reset(void)
 +{
@@ -8996,7 +9016,7 @@ index 3ae90c9..e1c9b1a 100644
  static int
  sweet_halt_restart(unsigned int type)
  {
-@@ -79,7 +161,7 @@ sweet_halt_restart(unsigned int type)
+@@ -79,7 +167,7 @@ sweet_halt_restart(unsigned int type)
  		return -1;
  	}
  	if (type == SWEET_PANIC_RESTART_CPU) {
@@ -13313,10 +13333,10 @@ index 0000000..4366105
 +#endif
 diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.cpp b/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.cpp
 new file mode 100644
-index 0000000..6bad787
+index 0000000..7ed8582
 --- /dev/null
 +++ b/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.cpp
-@@ -0,0 +1,668 @@
+@@ -0,0 +1,672 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "NativeAdrenoUserClient.h"
 +extern "C" volatile uint32_t native_adreno_trace_stage;
@@ -13382,7 +13402,7 @@ index 0000000..6bad787
 +    memset(entries_,0,sizeof(Entry)*NativeAdrenoClientMaxObjects);
 +    entry_count_=NativeAdrenoClientMaxObjects;
 +    vm_=vm;submit_=submit;ring_=ring;input_bits_=input_bits;output_bits_=output_bits;
-+    next_handle_=1;open_=true;
++    next_handle_=1;open_=true;submitted_=false;
 +    queues_[0]={0,true};
 +    /* Each client is a new GPU context for the CP: its first submission clears the BR/BV synchronization state. */
 +    ring_->requestContextReset();
@@ -13394,7 +13414,9 @@ index 0000000..6bad787
 +    if(queue_base%NativeAdrenoAbiMaxQueues || queue_base>UINT32_MAX-NativeAdrenoAbiMaxQueues || (window_start&4095) || (window_bytes&4095) ||
 +        (window_bytes && (window_start+window_bytes<window_start || window_start+window_bytes>(UINT64_C(1)<<input_bits_))))
 +        return kIOReturnBadArgument;
-+    if(liveObjects() || submit_->rangeOutstanding(queue_base_,NativeAdrenoAbiMaxQueues) ||
++    /* joyeuse: before the first scope queue_base_ is 0, backboardd's range: its frame in flight is not this client's work. Testing it
++     * refused a new client whenever the compositor was drawing, and the failed close() then marked the GPU lost for the whole boot. */
++    if(liveObjects() || (submitted_ && submit_->rangeOutstanding(queue_base_,NativeAdrenoAbiMaxQueues)) ||
 +        submit_->rangeOutstanding(queue_base,NativeAdrenoAbiMaxQueues))return kIOReturnBusy;
 +    queue_base_=queue_base;window_start_=window_start;window_bytes_=window_bytes;window_peak_=0;
 +    return kIOReturnSuccess;
@@ -13402,7 +13424,7 @@ index 0000000..6bad787
 +IOReturn NativeAdrenoUserClient::close()
 +{
 +    if(!open_)return kIOReturnNotReady;
-+    if(liveObjects() || submit_->rangeOutstanding(queue_base_,NativeAdrenoAbiMaxQueues))return kIOReturnBusy;
++    if(liveObjects() || (submitted_ && submit_->rangeOutstanding(queue_base_,NativeAdrenoAbiMaxQueues)))return kIOReturnBusy;
 +    for(size_t i=1;i<NativeAdrenoAbiMaxQueues;++i)if(queues_[i].active)return kIOReturnBusy;
 +    IODelete(entries_,Entry,entry_count_);entry_count_=0;
 +    queue_base_=0;window_start_=window_bytes_=window_peak_=0;
@@ -13594,6 +13616,7 @@ index 0000000..6bad787
 +        buffers[i]={entry->mapped,wire.iova,(size_t)wire.bytes};
 +    }
 +    uint32_t fence=0;
++    submitted_=true;
 +    const IOReturn status=submit_->submit(buffers,request->buffer_count,
 +        queue_base_+static_cast<uint32_t>(request->queue),&fence);
 +    if(status)return status;
@@ -13647,6 +13670,7 @@ index 0000000..6bad787
 +        buffers[i]={entry->mapped,wire.iova,(size_t)wire.bytes};
 +    }
 +    uint32_t fence=0;
++    submitted_=true;
 +    if(!status)status=submit_->submitResources(buffers,commands.buffer_count,
 +        queue_base_+static_cast<uint32_t>(commands.queue),resources,request->resource_count,&fence);
 +    IODelete(resources,NativeAdrenoSubmitResource,request->resource_count);
@@ -13987,10 +14011,10 @@ index 0000000..6bad787
 +}
 diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.h b/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.h
 new file mode 100644
-index 0000000..a936002
+index 0000000..551ff2b
 --- /dev/null
 +++ b/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.h
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,115 @@
 +/* SPDX-License-Identifier: MIT */
 +#ifndef NATIVE_ADRENO_USERCLIENT_H
 +#define NATIVE_ADRENO_USERCLIENT_H
@@ -14025,6 +14049,7 @@ index 0000000..a936002
 +    /* Allocated at open(), all-zero is the free state. */
 +    Entry *entries_=nullptr;
 +    size_t entry_count_=0;
++    bool submitted_=false;   /* joyeuse: this client has submitted GPU work */
 +    Queue queues_[NativeAdrenoAbiMaxQueues]{};
 +    NativeAdrenoVm *vm_=nullptr;
 +    NativeAdrenoSubmit *submit_=nullptr;

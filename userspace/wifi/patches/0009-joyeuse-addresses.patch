@@ -53,7 +53,7 @@ index 686f245..952f855 100644
  #define IPA_FW_DIR	"/var/local/fw/ipa"
  
 diff --git a/phone/wifi/wlfw.c b/phone/wifi/wlfw.c
-index a220f85..0459e3c 100644
+index a220f85..5456633 100644
 --- a/phone/wifi/wlfw.c
 +++ b/phone/wifi/wlfw.c
 @@ -31,8 +31,8 @@
@@ -67,11 +67,22 @@ index a220f85..0459e3c 100644
  /* Sweet ships bdwlan.<board id> (cnss naming): .bXX below 0xff, .XXX above. */
  #define BDF_DIR		"/var/local/fw/modem/"
  
-@@ -318,7 +318,9 @@ int wlfw_start(void)
+@@ -313,12 +313,19 @@ int wlfw_start(void)
+ 			link_poll(1);
+ 		/* which request shape this firmware takes is not known yet: try them in turn */
+ 		static char bdf_path[96];
+-		if (wlfw.board_id < 0xff)
++		/*
++		 * joyeuse: an unprogrammed board id (0xff) means the stock cnss-daemon picks by ro.boot.hwversion; this
++		 * phone's file is installed under these names (chip 0x4320: the UMC foundry's variant).
++		 */
++		if (wlfw.board_id == 0xff)
++			snprintf(bdf_path, sizeof(bdf_path), BDF_DIR "bdwlan-joyeuse%s.bin", wlfw.chip_id == 0x4320 ? "-umc" : "");
++		else if (wlfw.board_id < 0xff)
+ 			snprintf(bdf_path, sizeof(bdf_path), BDF_DIR "bdwlan.b%02x", wlfw.board_id);
  		else
  			snprintf(bdf_path, sizeof(bdf_path), BDF_DIR "bdwlan.%03x", wlfw.board_id & 0xfff);
  		const struct { const char *path; int file_id, type; unsigned seg; } v[] = {
-+			{ BDF_DIR "bdwlan-joyeuse.bin", 0, -1, 6144 },	/* the file the stock cnss-daemon picks, if installed */
  			{ bdf_path, 0, -1, 6144 },
 +			{ BDF_DIR "bdwlan.bin", 0, -1, 6144 },	/* no file for this board id */
  		};

@@ -1,3 +1,12 @@
+From: ios16-joyeuse
+Subject: [PATCH] joyeuse: Adreno 618 driver and Metal plug-in selection
+
+Ported from patches 0081-0175 of https://github.com/DC28088/ios-sweet (Redmi Note
+10 Pro) onto this tree; only the GPU, surface and presentation parts are taken.
+Replaces the diagnostic GPU probes of 0084, 0086, 0090 and 0092.
+Redmi Note 9 Pro changes: ZAP region 0x93b15000, WLED backlight hook of 0094 kept.
+The GPU stays off unless the boot-arg sweetgpu is set.
+
 diff --git a/bsd/conf/files b/bsd/conf/files
 index b1cbb37..33eb45f 100644
 --- a/bsd/conf/files

@@ -141,7 +141,7 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
 +extern void sweet_hid_touch(int finger, int down, int x, int y);
 +
 +#define JT_GCC_PA             0x00100000u
-+#define JT_TLMM_PA            0x03500000u
++#define JT_TLMM_PA            0x03100000u /* Atoll TLMM WEST; NORTH is +0x400000 */
 +#define JT_SE_PA              0x00a94000u
 +#define JT_GCC_EN             0x52008u
 +#define JT_GCC_RCG            0x18608u
@@ -155,7 +155,7 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
 +#define JT_CLK_S_AHB           (1u << 21)
 +#define JT_CLK_SE11            (1u << 27)
 +#define JT_CLK_HWC_GATING      (1u << 1)
-+#define JT_GPIO_CFG(n)         ((uint32_t)(n) * 0x1000u)
++#define JT_GPIO_CFG(n)         ((uint32_t)(n) * 0x1000u + ((n) < 53u ? 0x400000u : 0u))
 +#define JT_GPIO_IO(n)          (JT_GPIO_CFG(n) + 4u)
 +#define JT_MAX_CONTACTS        10u
 +#define JT_REPORT_DATA         62u
@@ -624,7 +624,7 @@ Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
 +	printf("JOYEUSE TOUCH: starting in %u s (FTS SPI, 1080x2400)\n", startup);
 +	jt_delay(startup * 1000u);
 +	jt.gcc = ml_io_map(JT_GCC_PA, 0x60000u);
-+	jt.tlmm = ml_io_map(JT_TLMM_PA, 0x40000u);
++	jt.tlmm = ml_io_map(JT_TLMM_PA, 0x450000u);
 +	jt.se = ml_io_map(JT_SE_PA, 0x4000u);
 +	if (!jt.gcc || !jt.tlmm || !jt.se) {
 +		printf("JOYEUSE TOUCH: MMIO mapping failed\n");

@@ -1,12 +1,3 @@
-From: ios16-joyeuse
-Subject: [PATCH] joyeuse: Adreno 618 driver and Metal plug-in selection
-
-Ported from patches 0081-0175 of https://github.com/DC28088/ios-sweet (Redmi Note
-10 Pro) onto this tree; only the GPU, surface and presentation parts are taken.
-Replaces the diagnostic GPU probes of 0084, 0086, 0090 and 0092.
-Redmi Note 9 Pro changes: ZAP region 0x93b15000, WLED backlight hook of 0094 kept.
-The GPU stays off unless the boot-arg sweetgpu is set.
-
 diff --git a/bsd/conf/files b/bsd/conf/files
 index b1cbb37..33eb45f 100644
 --- a/bsd/conf/files
@@ -3844,10 +3835,10 @@ index 99b591a..fca6cc9 100644
  	sweet_touch_spi_init();
  	return 0;
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 68612db..21d0738 100644
+index 68612db..e1a5620 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -445,6 +445,28 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
+@@ -445,6 +445,59 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
  	return error;
  }
  
@@ -3871,17 +3862,50 @@ index 68612db..21d0738 100644
 +    printf("SWEET GLES: backboardd will load /usr/lib/sweetgl.dylib\n");
 +    return 0;
 +}
++
++/*
++ * Compositor settings the Metal bundle otherwise takes from /var/local, which
++ * this root image lacks:
++ *   sweetsysmem (default 1)  FD_MESA_DEBUG=sysmem: no GMEM tile loads/stores,
++ *                            which cost more than the draws on CA's passes
++ *   sweetstrict (default 1)  strict IOSurface publication; 0 removes the marker
++ */
++extern int sweet_native_strict_marker(int on);       /* bsd/vfs/vfs_syscalls.c */
++
++static int
++sweet_native_exec_env(struct image_params *imgp, int ptr_size)
++{
++    const char *path=imgp->ip_strings+strlen("executable_path="), *base=path;
++    for (const char *c=path; *c; ++c) if (*c=='/') base=c+1;
++    if (strcmp(base,"backboardd")) return 0;
++    int sysmem=1, strict=1;
++    PE_parse_boot_argn("sweetsysmem", &sysmem, sizeof(sysmem));
++    PE_parse_boot_argn("sweetstrict", &strict, sizeof(strict));
++    int marker=sweet_native_strict_marker(strict!=0);
++    printf("SWEET NATIVE: backboardd sysmem=%d strict=%d (marker errno=%d)\n", sysmem, strict, marker);
++    if (!sysmem) return 0;
++    if (imgp->ip_argspace<ptr_size) return E2BIG;
++    static const char env[]="FD_MESA_DEBUG=sysmem";
++    int error=exec_add_user_string(imgp,CAST_USER_ADDR_T(env),UIO_SYSSPACE,TRUE);
++    if (error) return error;
++    if (imgp->ip_argspace<ptr_size) return E2BIG;
++    imgp->ip_argspace-=ptr_size;
++    imgp->ip_envc++;
++    return 0;
++}
 +#endif
 +
  /*
   * dyld is now passed the executable path as a getenv-like variable
   * in the same fashion as the stack_guard and malloc_entropy keys.
-@@ -5741,6 +5763,11 @@ exec_extract_strings(struct image_params *imgp)
+@@ -5741,6 +5794,13 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +    error=sweet_gles_exec_env(imgp,new_ptr_size);
++    if (error) goto bad;
++    error=sweet_native_exec_env(imgp,new_ptr_size);
 +    if (error) goto bad;
 +#endif
 +
@@ -3933,6 +3957,48 @@ index cb67b4d..7e32e33 100644
  	.mpc_fullname = "SWEET built-in Mobile File Integrity",
  	.mpc_ops = &sweet_amfi_mac_ops,
  };
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 90e68bb..d150ea0 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -9900,6 +9900,37 @@ mkdirat(proc_t p, struct mkdirat_args *uap, __unused int32_t *retval)
+ 	           UIO_USERSPACE);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* Create or remove the Metal bundle's strict-publication marker. */
++int sweet_native_strict_marker(int on);
++int
++sweet_native_strict_marker(int on)
++{
++	static const char dir[] = "/private/var/local";
++	static const char file[] = "/private/var/local/sweet-native-strict-publish";
++	vfs_context_t ctx = vfs_context_kernel();
++	struct vnode_attr va;
++	vnode_t vp = NULLVP;
++	int error;
++
++	if (!on) {
++		error = unlink1(ctx, NULLVP, CAST_USER_ADDR_T(file), UIO_SYSSPACE, 0);
++		return error == ENOENT ? 0 : error;
++	}
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_mode, 0755);
++	error = mkdir1at(ctx, CAST_USER_ADDR_T(dir), &va, AT_FDCWD, UIO_SYSSPACE);
++	if (error && error != EEXIST) {
++		return error;
++	}
++	error = vnode_open(file, O_CREAT | FWRITE | O_NOFOLLOW, 0644, 0, &vp, ctx);
++	if (error == 0) {
++		error = vnode_close(vp, FWRITE, ctx);
++	}
++	return error;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ static int
+ rmdirat_internal(vfs_context_t ctx, int fd, user_addr_t dirpath,
+     enum uio_seg segflg, int unlink_flags)
 diff --git a/iokit/Kernel/arm/SweetAMFI.cpp b/iokit/Kernel/arm/SweetAMFI.cpp
 new file mode 100644
 index 0000000..0c26208

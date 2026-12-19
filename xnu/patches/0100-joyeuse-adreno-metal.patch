@@ -4988,7 +4988,7 @@ index 2545cf9..3df053e 100644
  }
  
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index a0db7ab..7b17f25 100644
+index a0db7ab..50595c9 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -25,7 +25,7 @@
@@ -5195,7 +5195,24 @@ index a0db7ab..7b17f25 100644
  	uint64_t values[6] = {
  		(uint32_t)count, (uint32_t)(count >> 32),
  		(uint32_t)now, (uint32_t)(now >> 32),
-@@ -251,28 +367,92 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -239,6 +355,16 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			fb->fFadeStep = step + 1;
+ 		}
+ 		IOLockUnlock(fb->fLock);
++		/* joyeuse: with a working backlight go dark at once, then black the frame in one pass
++		 * (each pass over the uncached panel memory is slow: the 7-step fade took seconds). */
++		if (step == 0 && sweet_backlight_set(0) == 0) {
++			step = 6;
++			IOLockLock(fb->fLock);
++			if (fb->fPowerOff) {
++				fb->fFadeStep = 7;
++			}
++			IOLockUnlock(fb->fLock);
++		}
+ 		if (step <= 6) {
+ 			for (uint32_t y = 0; y < fb->fHeight; y++) {
+ 				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
+@@ -251,28 +377,92 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  				(void)sweet_backlight_set(0);
  			}
  		}
@@ -5302,7 +5319,7 @@ index a0db7ab..7b17f25 100644
  }
  
  void
-@@ -308,25 +488,229 @@ static uint64_t sweet_fb_swap_count;
+@@ -308,25 +498,229 @@ static uint64_t sweet_fb_swap_count;
  /* Copy each enabled layer's surface into the panel memory (no scaling). */
  /*
   * A swap only records the frame: copying 10 MB into the panel on every
@@ -5535,7 +5552,7 @@ index a0db7ab..7b17f25 100644
  	uint32_t mask = get32(rec, 0x104);
  
  
-@@ -406,21 +790,38 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -406,21 +800,38 @@ AppleCLCD::present(const uint8_t *rec)
  		    s->memory == NULL || last > s->memory->getLength()) {
  			src = 0;
  		}

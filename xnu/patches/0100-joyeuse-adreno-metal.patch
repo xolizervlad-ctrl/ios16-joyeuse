@@ -4344,20 +4344,22 @@ index 6582d66..a54abad 100644
  }
  #endif
 diff --git a/bsd/dev/sweet_touch_spi.c b/bsd/dev/sweet_touch_spi.c
-index 13ed5de..a40d5c7 100644
+index 13ed5de..c12e1d4 100644
 --- a/bsd/dev/sweet_touch_spi.c
 +++ b/bsd/dev/sweet_touch_spi.c
-@@ -38,6 +38,9 @@
+@@ -38,6 +38,11 @@
  
  extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
  extern kern_return_t thread_terminate(thread_t);
++extern int sweet_display_dark;          /* bsd/dev/sweet_dark.c */
++extern void sweet_dark_sleep(uint32_t ms);
 +extern processor_t thread_bind(processor_t);
 +extern processor_t cpu_to_processor(int);
 +extern uint32_t processor_avail_count;
  extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
  extern void sweet_hid_touch(int finger, int down, int x, int y);
  void sweet_touch_spi_init(void);
-@@ -762,6 +765,22 @@ ts_poll_touch(void)
+@@ -762,6 +767,22 @@ ts_poll_touch(void)
  	return 0;
  }
  
@@ -4380,7 +4382,7 @@ index 13ed5de..a40d5c7 100644
  static void
  ts_thread(void *arg, wait_result_t result)
  {
-@@ -780,6 +799,7 @@ ts_thread(void *arg, wait_result_t result)
+@@ -780,6 +801,7 @@ ts_thread(void *arg, wait_result_t result)
  	ts.div = (unsigned)div;
  	printf("SWEET TOUCHSPI: flags=%#x, starting in %d s\n", flags, delay_s);
  	ts_wait((unsigned)delay_s * 1000u);
@@ -4388,6 +4390,18 @@ index 13ed5de..a40d5c7 100644
  	ts.gcc = ml_io_map(TS_GCC_PA, 0x60000);
  	ts.west = ml_io_map(TS_WEST_PA, 0x40000);
  	ts.north = ml_io_map(TS_NORTH_PA, 0x10000);
+@@ -907,6 +929,11 @@ ts_thread(void *arg, wait_result_t result)
+ 		} else {
+ 			errors = 0;
+ 		}
++		/* display dark, no finger down: no polling until the display is on */
++		if (ts.active == 0 && __atomic_load_n(&sweet_display_dark, __ATOMIC_ACQUIRE)) {
++			sweet_dark_sleep(0);
++			continue;
++		}
+ 		ts_wait(10);
+ 	}
+ 	ts_report(0, ts.x, ts.y);
 diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
 index 99b591a..77387d0 100644
 --- a/bsd/dev/sweet_ufs.c

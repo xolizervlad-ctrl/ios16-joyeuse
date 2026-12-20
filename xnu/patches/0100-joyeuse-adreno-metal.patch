@@ -4280,10 +4280,10 @@ index 0000000..e27c05c
 +#endif
 diff --git a/bsd/dev/sweet_bt.c b/bsd/dev/sweet_bt.c
 new file mode 100644
-index 0000000..22fe7e9
+index 0000000..4262810
 --- /dev/null
 +++ b/bsd/dev/sweet_bt.c
-@@ -0,0 +1,2375 @@
+@@ -0,0 +1,2386 @@
 +/*
 + * joyeuse (SM7125): same SE3 UART, GPIO 38-41 and rails; only the GCC vote register and SMEM differ.
 + *
@@ -4637,10 +4637,21 @@ index 0000000..22fe7e9
 +	}
 +}
 +
++/* gcc-atoll gives s_ahb a hardware clock gate (hwcg_reg = its CBCR, bit 1): while that mode is on, the
++ * OFF bit only says the bus is idle right now, and Linux (clk_branch_in_hwcg_mode) does not look at it.
++ * What counts then is our vote. joyeuse reads 0x8000000a here with the clock granted. */
++static bool
++wl_s_ahb_ok(void)
++{
++	const uint32_t v = wl_rd(wl.gcc, CBCR_S_AHB);
++	return cbcr_on(CBCR_S_AHB) ||
++	       (v != 0xffffffffu && (v & (1u << 1)) && (wl_rd(wl.gcc, GCC_VOTE_WRAP0) & VOTE_S_AHB));
++}
++
 +static bool
 +wl_se_clocks_ok(void)
 +{
-+	return cbcr_on(CBCR_M_AHB) && cbcr_on(CBCR_S_AHB) && cbcr_on(CBCR_S3);
++	return cbcr_on(CBCR_M_AHB) && wl_s_ahb_ok() && cbcr_on(CBCR_S3);
 +}
 +
 +static void
@@ -12632,6 +12643,330 @@ index 972dc67..c8ada5b 100644
  	if (fReal) {
  		readSdam();
  		readQgAnchors();
+diff --git a/iokit/Kernel/arm/SweetBootAnim.h b/iokit/Kernel/arm/SweetBootAnim.h
+new file mode 100644
+index 0000000..d7d03de
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetBootAnim.h
+@@ -0,0 +1,318 @@
++/*
++ * HARMONY GANG boot animation (joyeuse): drawn by AppleCLCD from its start until the first iOS frame.
++ * Integer math only, no allocation here; also builds on a host for previews. Generated outline table:
++ * line segments in 1/16 pixel, centred on a 1080 pixel wide panel.
++ */
++#ifndef _SWEET_BOOT_ANIM_H
++#define _SWEET_BOOT_ANIM_H
++#include <stdint.h>
++
++#define SBA_W           1080
++#define SBA_H           360             /* text box */
++#define SBA_FAR         0x7fff          /* distance: nothing near */
++#define SBA_GLOW        (34 * 16)       /* glow radius, 1/16 pixel */
++#define SBA_BAR_W       420
++#define SBA_BAR_H       24
++#define SBA_BAR_GAP     60              /* text box to loader */
++
++struct sba_seg { int16_t x0, y0, x1, y1; };
++static const struct sba_seg sba_big[] = {
++	{ 1955, 960, 1955, 2720 },
++	{ 3328, 960, 3328, 2720 },
++	{ 1955, 1840, 3328, 1840 },
++	{ 3808, 2720, 4565, 960 },
++	{ 4565, 960, 5322, 2720 },
++	{ 4090, 2157, 5040, 2157 },
++	{ 5802, 2720, 5802, 960 },
++	{ 5802, 960, 6576, 960 },
++	{ 6576, 960, 6576, 960 },
++	{ 6576, 960, 6728, 984 },
++	{ 6728, 984, 6866, 1054 },
++	{ 6866, 1054, 6975, 1163 },
++	{ 6975, 1163, 7045, 1301 },
++	{ 7045, 1301, 7069, 1453 },
++	{ 7069, 1453, 7045, 1605 },
++	{ 7045, 1605, 6975, 1742 },
++	{ 6975, 1742, 6866, 1851 },
++	{ 6866, 1851, 6728, 1921 },
++	{ 6728, 1921, 6576, 1946 },
++	{ 6576, 1946, 5802, 1946 },
++	{ 6506, 1946, 7104, 2720 },
++	{ 7584, 2720, 7584, 960 },
++	{ 7584, 960, 8446, 2086 },
++	{ 8446, 2086, 9309, 960 },
++	{ 9309, 960, 9309, 2720 },
++	{ 11549, 1840, 11532, 2012 },
++	{ 11532, 2012, 11482, 2177 },
++	{ 11482, 2177, 11400, 2329 },
++	{ 11400, 2329, 11291, 2462 },
++	{ 11291, 2462, 11158, 2572 },
++	{ 11158, 2572, 11006, 2653 },
++	{ 11006, 2653, 10840, 2703 },
++	{ 10840, 2703, 10669, 2720 },
++	{ 10669, 2720, 10497, 2703 },
++	{ 10497, 2703, 10332, 2653 },
++	{ 10332, 2653, 10180, 2572 },
++	{ 10180, 2572, 10047, 2462 },
++	{ 10047, 2462, 9937, 2329 },
++	{ 9937, 2329, 9856, 2177 },
++	{ 9856, 2177, 9806, 2012 },
++	{ 9806, 2012, 9789, 1840 },
++	{ 9789, 1840, 9806, 1668 },
++	{ 9806, 1668, 9856, 1503 },
++	{ 9856, 1503, 9937, 1351 },
++	{ 9937, 1351, 10047, 1218 },
++	{ 10047, 1218, 10180, 1108 },
++	{ 10180, 1108, 10332, 1027 },
++	{ 10332, 1027, 10497, 977 },
++	{ 10497, 977, 10669, 960 },
++	{ 10669, 960, 10840, 977 },
++	{ 10840, 977, 11006, 1027 },
++	{ 11006, 1027, 11158, 1108 },
++	{ 11158, 1108, 11291, 1218 },
++	{ 11291, 1218, 11400, 1351 },
++	{ 11400, 1351, 11482, 1503 },
++	{ 11482, 1503, 11532, 1668 },
++	{ 11532, 1668, 11549, 1840 },
++	{ 12029, 2720, 12029, 960 },
++	{ 12029, 960, 13437, 2720 },
++	{ 13437, 2720, 13437, 960 },
++	{ 13917, 960, 14621, 1875 },
++	{ 14621, 1875, 15325, 960 },
++	{ 14621, 1875, 14621, 2720 },
++};
++static const struct sba_seg sba_small[] = {
++	{ 6340, 3819, 6275, 3771 },
++	{ 6275, 3771, 6202, 3736 },
++	{ 6202, 3736, 6124, 3717 },
++	{ 6124, 3717, 6043, 3712 },
++	{ 6043, 3712, 5963, 3724 },
++	{ 5963, 3724, 5887, 3751 },
++	{ 5887, 3751, 5818, 3791 },
++	{ 5818, 3791, 5757, 3845 },
++	{ 5757, 3845, 5708, 3909 },
++	{ 5708, 3909, 5673, 3982 },
++	{ 5673, 3982, 5652, 4060 },
++	{ 5652, 4060, 5646, 4140 },
++	{ 5646, 4140, 5657, 4221 },
++	{ 5657, 4221, 5682, 4297 },
++	{ 5682, 4297, 5722, 4367 },
++	{ 5722, 4367, 5775, 4429 },
++	{ 5775, 4429, 5838, 4479 },
++	{ 5838, 4479, 5910, 4515 },
++	{ 5910, 4515, 5988, 4537 },
++	{ 5988, 4537, 6068, 4544 },
++	{ 6068, 4544, 6149, 4535 },
++	{ 6149, 4535, 6226, 4511 },
++	{ 6226, 4511, 6296, 4472 },
++	{ 6296, 4472, 6358, 4420 },
++	{ 6358, 4420, 6409, 4357 },
++	{ 6409, 4357, 6447, 4286 },
++	{ 6447, 4286, 6470, 4208 },
++	{ 6470, 4208, 6478, 4128 },
++	{ 6478, 4128, 6478, 4161 },
++	{ 6478, 4161, 6145, 4161 },
++	{ 7453, 4544, 7811, 3712 },
++	{ 7811, 3712, 8169, 4544 },
++	{ 7587, 4278, 8036, 4278 },
++	{ 9161, 4544, 9161, 3712 },
++	{ 9161, 3712, 9827, 4544 },
++	{ 9827, 4544, 9827, 3712 },
++	{ 11513, 3819, 11448, 3771 },
++	{ 11448, 3771, 11375, 3736 },
++	{ 11375, 3736, 11297, 3717 },
++	{ 11297, 3717, 11216, 3712 },
++	{ 11216, 3712, 11136, 3724 },
++	{ 11136, 3724, 11060, 3751 },
++	{ 11060, 3751, 10990, 3791 },
++	{ 10990, 3791, 10930, 3845 },
++	{ 10930, 3845, 10881, 3909 },
++	{ 10881, 3909, 10845, 3982 },
++	{ 10845, 3982, 10824, 4060 },
++	{ 10824, 4060, 10819, 4140 },
++	{ 10819, 4140, 10829, 4221 },
++	{ 10829, 4221, 10855, 4297 },
++	{ 10855, 4297, 10894, 4367 },
++	{ 10894, 4367, 10947, 4429 },
++	{ 10947, 4429, 11011, 4479 },
++	{ 11011, 4479, 11083, 4515 },
++	{ 11083, 4515, 11160, 4537 },
++	{ 11160, 4537, 11241, 4544 },
++	{ 11241, 4544, 11321, 4535 },
++	{ 11321, 4535, 11398, 4511 },
++	{ 11398, 4511, 11469, 4472 },
++	{ 11469, 4472, 11531, 4420 },
++	{ 11531, 4420, 11582, 4357 },
++	{ 11582, 4357, 11619, 4286 },
++	{ 11619, 4286, 11643, 4208 },
++	{ 11643, 4208, 11651, 4128 },
++	{ 11651, 4128, 11651, 4161 },
++	{ 11651, 4161, 11318, 4161 },
++};
++
++static inline uint32_t
++sba_isqrt(uint32_t v)
++{
++	uint32_t r = 0, b = 1u << 30;
++	while (b > v) {
++		b >>= 2;
++	}
++	while (b) {
++		if (v >= r + b) {
++			v -= r + b;
++			r = (r >> 1) + b;
++		} else {
++			r >>= 1;
++		}
++		b >>= 2;
++	}
++	return r;
++}
++
++/* dist[SBA_H][SBA_W]: distance to the outline of the nearest stroke (stroke half width subtracted), 1/16 pixel. */
++static void
++sba_trace(uint16_t *dist, const struct sba_seg *segs, unsigned count, int32_t half)
++{
++	const int32_t reach = SBA_GLOW + half;
++	for (unsigned n = 0; n < count; n++) {
++		const struct sba_seg *s = &segs[n];
++		const int32_t dx = s->x1 - s->x0, dy = s->y1 - s->y0;
++		const int32_t len2 = dx * dx + dy * dy;
++		int32_t l = (s->x0 < s->x1 ? s->x0 : s->x1) - reach, r = (s->x0 > s->x1 ? s->x0 : s->x1) + reach;
++		int32_t t = (s->y0 < s->y1 ? s->y0 : s->y1) - reach, b = (s->y0 > s->y1 ? s->y0 : s->y1) + reach;
++		l = l < 0 ? 0 : l / 16;
++		t = t < 0 ? 0 : t / 16;
++		r = r / 16 >= SBA_W ? SBA_W - 1 : r / 16;
++		b = b / 16 >= SBA_H ? SBA_H - 1 : b / 16;
++		for (int32_t y = t; y <= b; y++) {
++			uint16_t *row = dist + y * SBA_W;
++			for (int32_t x = l; x <= r; x++) {
++				const int32_t px = x * 16 + 8 - s->x0, py = y * 16 + 8 - s->y0;
++				int64_t dot = (int64_t)px * dx + (int64_t)py * dy;
++				dot = dot < 0 ? 0 : (dot > len2 ? len2 : dot);
++				const int32_t ex = px - (len2 ? (int32_t)(dot * dx / len2) : 0);
++				const int32_t ey = py - (len2 ? (int32_t)(dot * dy / len2) : 0);
++				int32_t d = (int32_t)sba_isqrt((uint32_t)(ex * ex + ey * ey)) - half;
++				d = d < 0 ? 0 : d;
++				if (d < row[x]) {
++					row[x] = (uint16_t)d;
++				}
++			}
++		}
++	}
++}
++
++static void
++sba_prepare(uint16_t *dist)
++{
++	for (uint32_t i = 0; i < SBA_W * SBA_H; i++) {
++		dist[i] = SBA_FAR;
++	}
++	sba_trace(dist, sba_big, sizeof(sba_big) / sizeof(sba_big[0]), 6 * 16);
++	sba_trace(dist, sba_small, sizeof(sba_small) / sizeof(sba_small[0]), 3 * 16);
++}
++
++/* 0..256..0 triangle of period p, smoothed (3t^2 - 2t^3). */
++static inline int32_t
++sba_wave(uint32_t t, uint32_t p)
++{
++	int32_t v = (int32_t)((t % p) * 512 / p);
++	v = v > 256 ? 512 - v : v;
++	return (v * v * (768 - 2 * v)) >> 16;
++}
++
++static inline int32_t
++sba_ramp(int32_t v, int32_t from, int32_t to)
++{
++	return v <= from ? 0 : (v >= to ? 256 : (v - from) * 256 / (to - from));
++}
++
++/* Violet -> cyan -> pink, drifting slowly to the right. */
++static inline void
++sba_color(int32_t x, uint32_t ms, int32_t c[3])
++{
++	static const uint8_t stop[4][3] = { { 122, 92, 255 }, { 48, 208, 255 }, { 255, 92, 190 }, { 122, 92, 255 } };
++	const uint32_t at = ((uint32_t)(x + 4 * SBA_W) * 768 / (2 * SBA_W) + 768 * 64 - (ms / 12) % 768) % 768;
++	const uint32_t i = at >> 8;
++	const int32_t f = (int32_t)(at & 255);
++	for (int k = 0; k < 3; k++) {
++		c[k] = stop[i][k] + (((int32_t)stop[i + 1][k] - stop[i][k]) * f >> 8);
++	}
++}
++
++static inline uint32_t
++sba_pack(int32_t r, int32_t g, int32_t b)
++{
++	r = r > 255 ? 255 : r;
++	g = g > 255 ? 255 : g;
++	b = b > 255 ? 255 : b;
++	return 0xff000000u | (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)b;
++}
++
++/* One frame at ms since the start: fb is the panel (a8r8g8b8), width must be SBA_W. */
++static void
++sba_frame(volatile uint32_t *fb, uint32_t stride_px, uint32_t height, const uint16_t *dist, uint32_t ms)
++{
++	const uint32_t top = (height - SBA_H) / 2 - 60;
++	const int32_t edge = (int32_t)(ms * 9 / 10) - 120;              /* reveal, left to right in ~1.4 s */
++	const int32_t sweep = (int32_t)(ms % 2600) * 2 - 1100;         /* highlight crossing the letters */
++	const int32_t breath = 96 + (sba_wave(ms, 3200) * 110 >> 8);
++	for (uint32_t y = 0; y < SBA_H; y++) {
++		volatile uint32_t *out = fb + (top + y) * stride_px;
++		const uint16_t *row = dist + y * SBA_W;
++		for (int32_t x = 0; x < SBA_W; x++) {
++			const int32_t d = row[x];
++			if (d >= SBA_GLOW) {
++				out[x] = 0xff000000u;
++				continue;
++			}
++			const int32_t show = 256 - sba_ramp(x, edge, edge + 140);
++			const int32_t core = d >= 16 ? 0 : (16 - d) * 16;        /* one pixel of smoothing */
++			int32_t glow = (SBA_GLOW - d) * 256 / SBA_GLOW;
++			glow = (glow * glow >> 8) * glow >> 8;
++			glow = glow * breath >> 8;
++			int32_t s = x + (int32_t)y / 2 - sweep;
++			s = s < 0 ? -s : s;
++			const int32_t shine = s >= 130 ? 0 : (130 - s) * 256 / 130;
++			const int32_t lead = sba_ramp(x, edge - 160, edge) * show >> 8;     /* bright front of the reveal */
++			int32_t white = 70 + (shine * 186 >> 8) + lead;
++			white = white > 256 ? 256 : white;
++			int32_t c[3], o[3];
++			sba_color(x, ms, c);
++			for (int k = 0; k < 3; k++) {
++				const int32_t body = c[k] + ((255 - c[k]) * white >> 8);
++				const int32_t halo = c[k] * (glow + (glow * shine >> 9)) >> 8;
++				o[k] = ((body * core + halo * (256 - core)) >> 8) * show >> 8;
++			}
++			out[x] = sba_pack(o[0], o[1], o[2]);
++		}
++	}
++	/* The loader: a dim line with a comet gliding from side to side. */
++	const uint32_t bx = (SBA_W - SBA_BAR_W) / 2, by = top + SBA_H + SBA_BAR_GAP;
++	const int32_t in = sba_ramp((int32_t)ms, 1300, 2000);
++	const int32_t pos = 40 + (sba_wave(ms, 2400) * (SBA_BAR_W - 80) >> 8);
++	for (uint32_t y = 0; y < SBA_BAR_H; y++) {
++		volatile uint32_t *out = fb + (by + y) * stride_px + bx;
++		int32_t v = (int32_t)(2 * y + 1) - SBA_BAR_H;
++		v = v < 0 ? -v : v;                                             /* half pixels from the axis */
++		for (int32_t x = 0; x < SBA_BAR_W; x++) {
++			const int32_t end = x < SBA_BAR_W - 1 - x ? x : SBA_BAR_W - 1 - x;
++			const int32_t line = v <= 3 ? (end >= 3 ? 256 : end * 85) : 0;
++			int32_t dx = x - pos;
++			dx = dx < 0 ? -dx : dx;
++			const int32_t comet = dx >= 90 ? 0 : (90 - dx) * 256 / 90;
++			int32_t fall = 256 - v * 256 / SBA_BAR_H;
++			fall = (fall * fall >> 8) * fall >> 8;
++			int32_t c[3], o[3];
++			sba_color((int32_t)bx + x, ms, c);
++			const int32_t hot = comet * comet >> 8;
++			for (int k = 0; k < 3; k++) {
++				int32_t body = (38 + ((c[k] + ((255 - c[k]) * hot >> 8) - 38) * comet >> 8)) * line >> 8;
++				const int32_t halo = c[k] * (hot * fall >> 8) >> 9;
++				o[k] = (body > halo ? body : halo) * in >> 8;
++			}
++			out[x] = sba_pack(o[0], o[1], o[2]);
++		}
++	}
++}
++#endif /* _SWEET_BOOT_ANIM_H */
 diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 index 2545cf9..37f20d8 100644
 --- a/iokit/Kernel/arm/SweetCPU.cpp
@@ -12866,7 +13201,7 @@ index 2545cf9..37f20d8 100644
  }
  
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index a0db7ab..49cbdc9 100644
+index a0db7ab..91cd152 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -25,7 +25,7 @@
@@ -12878,13 +13213,16 @@ index a0db7ab..49cbdc9 100644
   * sends (count, mach_absolute_time, 0) as 32-bit halves to clients that
   * enabled it, through the port they registered (IOConnectSetNotificationPort).
   *
-@@ -49,7 +49,31 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+@@ -49,7 +49,34 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
  #include <IOKit/system.h>
  #include <pexpert/pexpert.h>
  #include <kern/clock.h>
 +#include <kern/thread.h>
++#include <kern/debug.h>
++#include <mach/thread_act.h>
  #include <sys/proc.h>
 +#include "unixnu/NativeAdrenoMemory.h"
++#include "SweetBootAnim.h"
 +extern "C" int sweet_native_adreno_cpu_present_begin(uint32_t swap_fence, const uint64_t *pages, unsigned count);
 +extern "C" void sweet_nap_us(uint32_t us);      /* SweetNativeAdrenoClient.cpp: sleep without timer coalescing */
 +extern "C" uint32_t sweet_native_adreno_last_fence(void);
@@ -12910,7 +13248,7 @@ index a0db7ab..49cbdc9 100644
  
  enum {
  	kSweetFBGetLayerDefaultSurface  = 3,
-@@ -68,12 +92,15 @@ enum {
+@@ -68,12 +95,15 @@ enum {
  #define SWEET_FB_LAYERS                 4
  #define SWEET_FB_NOTIFY_TYPES           8
  #define SWEET_FB_NOTIFY_VSYNC           5
@@ -12930,7 +13268,7 @@ index a0db7ab..49cbdc9 100644
  #define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
  /*
   * The iOS userland only has status bar / layout data for real iPhone
-@@ -103,6 +130,8 @@ class AppleCLCD : public IOMobileFramebuffer {
+@@ -103,6 +133,8 @@ class AppleCLCD : public IOMobileFramebuffer {
  	uint64_t            fVsyncCount;
  
  	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
@@ -12939,8 +13277,17 @@ index a0db7ab..49cbdc9 100644
  
  public:
  	uint64_t      fPhys;
-@@ -118,7 +147,42 @@ public:
+@@ -116,9 +148,51 @@ public:
+ 	OSArray      *fClients;
+ 	uint32_t      fSwapID;
  	bool          fConsolePaused;
++	/* Boot animation: runs from start() to the first iOS frame. fAnimLock is held while one is drawn. */
++	IOLock       *fAnimLock;
++	bool          fAnimStop;
++	uint16_t     *fAnimDist;
++	static void animThread(void *arg, wait_result_t result);
++	void animStart(void);
++	void animEnd(void);
  	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
  	bool          fDirty;
 -	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
@@ -12983,7 +13330,7 @@ index a0db7ab..49cbdc9 100644
  	bool          fPowerOff;      /* RequestPowerChange(0) */
  	uint32_t      fFadeStep;      /* fade-out steps done while off */
  	uint32_t      fWakeTicks;     /* vsync ticks since wake while the backlight is still pending, 0 = none */
-@@ -127,6 +191,12 @@ public:
+@@ -127,6 +201,12 @@ public:
  	void addClient(IOMobileFramebufferUserClient *client);
  	void removeClient(IOMobileFramebufferUserClient *client);
  	void swap(const uint8_t *rec);
@@ -12996,7 +13343,7 @@ index a0db7ab..49cbdc9 100644
  	void present(const uint8_t *rec);
  };
  
-@@ -187,12 +257,25 @@ AppleCLCD::start(IOService *provider)
+@@ -187,12 +267,26 @@ AppleCLCD::start(IOService *provider)
  	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
  	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
  	fWorkLoop = IOWorkLoop::workLoop();
@@ -13020,10 +13367,11 @@ index a0db7ab..49cbdc9 100644
 +			thread_deallocate(presenter);
 +		}
 +	}
++	animStart();
  	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
  	if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
  		IOLog("SWEET FB: no vsync timer\n");
-@@ -200,26 +283,180 @@ AppleCLCD::start(IOService *provider)
+@@ -200,26 +294,263 @@ AppleCLCD::start(IOService *provider)
  	}
  	uint32_t hz = 10;
  	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
@@ -13079,6 +13427,89 @@ index a0db7ab..49cbdc9 100644
  	return true;
  }
  
++/* Boot-arg sweetbootanim=0: none; sweetbootlog=1 shows the text log instead. */
++void
++AppleCLCD::animStart(void)
++{
++	int on = 1, log = 0;
++	PE_parse_boot_argn("sweetbootanim", &on, sizeof(on));
++	PE_parse_boot_argn("sweetbootlog", &log, sizeof(log));
++	if (!on || log || fWidth != SBA_W || fHeight < 1200 || (fRowBytes & 3)) {
++		return;
++	}
++	fAnimLock = IOLockAlloc();
++	fAnimDist = (uint16_t *)IOMallocData(SBA_W * SBA_H * sizeof(uint16_t));
++	thread_t thread = THREAD_NULL;
++	if (fAnimLock == NULL || fAnimDist == NULL ||
++	    kernel_thread_start(&AppleCLCD::animThread, this, &thread) != KERN_SUCCESS) {
++		if (fAnimDist != NULL) {
++			IOFreeData(fAnimDist, SBA_W * SBA_H * sizeof(uint16_t));
++			fAnimDist = NULL;
++		}
++		IOLog("SWEET FB: no boot animation\n");
++		return;
++	}
++	thread_deallocate(thread);
++}
++
++void
++AppleCLCD::animThread(void *arg, wait_result_t result)
++{
++	(void)result;
++	AppleCLCD *fb = (AppleCLCD *)arg;
++	sba_prepare(fb->fAnimDist);
++	IOLockLock(fb->fAnimLock);
++	if (!fb->fAnimStop) {
++		for (uint32_t y = 0; y < fb->fHeight; y++) {
++			volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
++			for (uint32_t x = 0; x < fb->fWidth; x++) {
++				row[x] = 0xff000000u;
++			}
++		}
++	}
++	IOLockUnlock(fb->fAnimLock);
++	const uint64_t began = mach_absolute_time();
++	uint64_t busy = 0;
++	uint32_t frames = 0, ms = 0;
++	for (;;) {
++		const uint64_t start = mach_absolute_time();
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(start - began, &ns);
++		ms = (uint32_t)(ns / NSEC_PER_MSEC);
++		IOLockLock(fb->fAnimLock);
++		const bool stop = fb->fAnimStop || panic_active();
++		if (!stop) {
++			sba_frame((volatile uint32_t *)fb->fPixels, fb->fRowBytes / 4, fb->fHeight, fb->fAnimDist, ms);
++		}
++		IOLockUnlock(fb->fAnimLock);
++		if (stop) {
++			break;
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
++		const uint32_t us = (uint32_t)(ns / NSEC_PER_USEC);
++		busy += us;
++		frames++;
++		sweet_nap_us(us < 31000 ? 33000 - us : 2000);
++	}
++	IOFreeData(fb->fAnimDist, SBA_W * SBA_H * sizeof(uint16_t));
++	fb->fAnimDist = NULL;
++	IOLog("SWEET FB: boot animation %u frames in %u ms, %llu us each\n", frames, ms, frames ? busy / frames : 0);
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* Before the first iOS frame is copied: no animation frame is being drawn after this returns. */
++void
++AppleCLCD::animEnd(void)
++{
++	if (fAnimLock == NULL || fAnimStop) {
++		return;
++	}
++	IOLockLock(fAnimLock);
++	fAnimStop = true;
++	IOLockUnlock(fAnimLock);
++}
++
 +/* Advance on an absolute cadence. Skip missed slots instead of queuing bursts. */
 +void
 +AppleCLCD::rearmVsync(void)
@@ -13207,7 +13638,7 @@ index a0db7ab..49cbdc9 100644
  	uint64_t values[6] = {
  		(uint32_t)count, (uint32_t)(count >> 32),
  		(uint32_t)now, (uint32_t)(now >> 32),
-@@ -239,6 +476,16 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -239,6 +570,16 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  			fb->fFadeStep = step + 1;
  		}
  		IOLockUnlock(fb->fLock);
@@ -13224,7 +13655,7 @@ index a0db7ab..49cbdc9 100644
  		if (step <= 6) {
  			for (uint32_t y = 0; y < fb->fHeight; y++) {
  				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
-@@ -251,28 +498,101 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -251,28 +592,101 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  				(void)sweet_backlight_set(0);
  			}
  		}
@@ -13340,7 +13771,7 @@ index a0db7ab..49cbdc9 100644
  }
  
  void
-@@ -308,25 +628,374 @@ static uint64_t sweet_fb_swap_count;
+@@ -308,31 +722,381 @@ static uint64_t sweet_fb_swap_count;
  /* Copy each enabled layer's surface into the panel memory (no scaling). */
  /*
   * A swap only records the frame: copying 10 MB into the panel on every
@@ -13718,7 +14149,14 @@ index a0db7ab..49cbdc9 100644
  	uint32_t mask = get32(rec, 0x104);
  
  
-@@ -351,7 +1020,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 	if (!fConsolePaused) {
+ 		int quiet = 0;
+ 		fConsolePaused = true;
++		animEnd();
+ 		if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
+ 			/* Not PE_initialize_console(kPEDisableScreen): its console switch
+ 			 * writes the read-only-late cons_ops_index and panics. */
+@@ -351,7 +1115,10 @@ AppleCLCD::present(const uint8_t *rec)
  		if (!(mask & (1u << layer)) || id == 0) {
  			continue;
  		}
@@ -13730,7 +14168,7 @@ index a0db7ab..49cbdc9 100644
  		if (sweet_fb_swaps_logged < 16) {
  			sweet_fb_swaps_logged++;
  			IOLog("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
-@@ -406,21 +1078,38 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -406,21 +1173,38 @@ AppleCLCD::present(const uint8_t *rec)
  		    s->memory == NULL || last > s->memory->getLength()) {
  			src = 0;
  		}
@@ -13777,7 +14215,7 @@ index a0db7ab..49cbdc9 100644
  		}
  		s->release();
  	}
-@@ -566,12 +1255,27 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -566,12 +1350,27 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  				fFB->fFadeStep = 0;
  				fFB->fWakeTicks = off ? 0 : 1;  /* on: backlight follows the redrawn frame */
  				fFB->fDirty = true;     /* on: redraw the latest frame */
@@ -22236,6 +22674,45 @@ index b082a10..a934a40 100644
  		platform_cache_idle_enter();
  #endif
  
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 0f7f763..90d664b 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -46,6 +46,9 @@
+ #include <kern/cpu_data.h>
+ #include <kern/sched_prim.h>
+ #include <libkern/section_keywords.h>
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <pexpert/pexpert.h>
++#endif
+ 
+ #if __arm64__
+ #include <machine/machine_routines.h>
+@@ -274,7 +277,11 @@ extern void sweet_usb_panic_pump(void);                 /* bsd/dev/sweet_usb.c *
+  * console text still goes to the persistent log, but is not drawn over
+  * the GUI. A panic draws again.
+  */
+-int sweet_console_muted;
++/*
++ * -1: not decided yet. joyeuse: the boot log is not drawn (the boot animation is shown instead) unless
++ * boot-arg sweetbootlog=1 asks for it. It always reaches the persistent log, and a panic always draws.
++ */
++int sweet_console_muted = -1;
+ #endif
+ 
+ static inline void
+@@ -287,6 +294,11 @@ _cnputs(char *c, int size, bool poll)
+ 	if (panic_active()) {
+ 		sweet_usb_panic_pump();        /* live log: flush to the host without threads */
+ 	}
++	if (sweet_console_muted < 0 && PE_state.initialized) {
++		int show = 0;
++		(void)PE_parse_boot_argn("sweetbootlog", &show, sizeof(show));
++		sweet_console_muted = show ? 0 : 1;
++	}
+ 	if (sweet_console_muted && !panic_active()) {
+ 		return;
+ 	}
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
 index a20a764..d5c30b4 100644
 --- a/osfmk/kern/exception.c

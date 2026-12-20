@@ -7749,10 +7749,10 @@ index 0000000..3462095
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/bsd/dev/sweet_dark.c b/bsd/dev/sweet_dark.c
 new file mode 100644
-index 0000000..742be78
+index 0000000..84d72cc
 --- /dev/null
 +++ b/bsd/dev/sweet_dark.c
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,101 @@
 +/*
 + * Display-dark power state. Adapted from DC28088/ios-sweet 0200, which follows ios-flame (Pixel 4a
 + * "sunfish" port, MIT) xnu 0242 "display-dark idle" (itself after akshaynexus/iOSPlus10 0382, MIT)
@@ -7780,6 +7780,7 @@ index 0000000..742be78
 +void sweet_dark_set(int dark);
 +void sweet_dark_sleep(uint32_t ms);
 +extern void sweet_cpufreq_dark(int dark);   /* iokit/Kernel/arm/SweetCPU.cpp */
++extern boolean_t mach_timer_coalescing_enabled;        /* osfmk/kern/timer_call.c */
 +
 +int sweet_display_dark;                 /* 1 while the display is off (and sweetdark=1) */
 +const uint32_t sweet_dark_usb_ms = 20;
@@ -7812,6 +7813,8 @@ index 0000000..742be78
 +	if (was == !!dark) {
 +		return;
 +	}
++	/* Screen on: short sleeps end on time (smooth frames). Dark: wakeups are grouped again (battery). */
++	mach_timer_coalescing_enabled = dark ? TRUE : FALSE;
 +	if (sweet_dark_clk) {
 +		sweet_cpufreq_dark(dark);
 +	}
@@ -7853,10 +7856,10 @@ index 0000000..742be78
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
 new file mode 100644
-index 0000000..a38e74f
+index 0000000..0efb9e9
 --- /dev/null
 +++ b/bsd/dev/sweet_gpu.c
-@@ -0,0 +1,808 @@
+@@ -0,0 +1,909 @@
 +/*
 + * SWEET Adreno 618 bring-up. sweetgpu=1 reads GPUCC and command DB only.
 + * sweetgpu=2 adds deferred RPMh ARC READ transactions after touch power.
@@ -8094,14 +8097,15 @@ index 0000000..a38e74f
 +	 * phone lists 650 and 800MHz; the pinned table pairs them with NOM_L1 and
 +	 * TURBO (opp-supported-hw 0x1d / 0x19). */
 +	{ 650000u, 320u },      /* NOM_L1 */
-+	{ 800000u, 384u },      /* TURBO */
++	/* joyeuse: this phone's own kernel lists 267/355/430/565/650/750 MHz, never 800. */
++	{ 750000u, 384u },      /* TURBO */
 +};
 +static unsigned sweet_gpu_opp_mx[6];
 +
 +static void
 +sweet_gpu_levels_prepare(void)
 +{
-+	uint32_t target = 800000u;
++	uint32_t target = 750000u;
 +	PE_parse_boot_argn("sweetgpukhz", &target, sizeof(target));
 +	a618_gpu_level_count = 0;
 +	unsigned count = 0;
@@ -8113,9 +8117,9 @@ index 0000000..a38e74f
 +		unsigned mx = 0;
 +		int error = sweet_rpmh_adreno_level_vote(sweet_gpu_opps[i].level, &vote, &mx);
 +		if (error) {
-+			printf("SWEET ADRENO: OPP %u kHz vote errno=%d; single legacy level\n",
++			printf("SWEET ADRENO: OPP %u kHz vote errno=%d; table ends below it\n",
 +			    sweet_gpu_opps[i].khz, error);
-+			return;
++			break;
 +		}
 +		a618_gpu_levels[count].vote = vote;
 +		a618_gpu_levels[count].khz = sweet_gpu_opps[i].khz;
@@ -8189,6 +8193,96 @@ index 0000000..a38e74f
 +	    (cfg >> 8) & 7, cfg & 0x1f, sweet_gpucc_read(0x1024), sweet_gpucc_read(0x1028));
 +}
 +
++/*
++ * Thermal guard (joyeuse v26): the die sensors of TSENS block 0 (9-12 big cores, 13-14 GPU; see
++ * SweetTSENS.cpp for the registers), read only, every 2 s. Above 80 C the GPU goes one level down
++ * at a time, not below 430 MHz; under 70 C it comes back up. No valid sensor: 565 MHz, the level used so far.
++ */
++#define SWEET_GPU_TSENS_PA      0x0c260000u     /* TM at +0x3000 */
++static vm_offset_t sweet_gpu_guard_gmu;
++
++static int
++sweet_gpu_die_temp(vm_offset_t tm)
++{
++	int max = -1000;
++	for (unsigned id = 9; id <= 14; ++id) {
++		const uint32_t st = sweet_adreno_read((void *)tm, 0x3000 + 0xa0 + 4 * id);
++		if (!(st & (1u << 21))) {
++			continue;
++		}
++		int t = (int)(st & 0xfff);
++		if (t & 0x800) {
++			t -= 0x1000;
++		}
++		if (t > max && t < 1500) {
++			max = t;
++		}
++	}
++	return max;             /* 0.1 C */
++}
++
++static void
++sweet_gpu_guard_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	static int chan;
++	const struct a618_io gmu_io = {(void *)sweet_gpu_guard_gmu,
++	    sweet_adreno_read, sweet_adreno_write, sweet_adreno_delay};
++	const unsigned top = a618_gpu_level_count - 1;
++	unsigned level = top, safe = top, low = 0;
++	for (unsigned i = 0; i <= top; ++i) {
++		if (a618_gpu_levels[i].khz <= 565000u) {
++			safe = i;
++		}
++		if (a618_gpu_levels[i].khz <= 430000u) {
++			low = i;
++		}
++	}
++	vm_offset_t tm = ml_io_map(SWEET_GPU_TSENS_PA, 0x4000);
++	int hottest = -1000;
++	unsigned changes = 0;
++	for (unsigned tick = 0;; ++tick) {
++		const int t = tm ? sweet_gpu_die_temp(tm) : -1000;
++		if (t > hottest) {
++			hottest = t;
++		}
++		unsigned want = level;
++		if (t <= -1000) {
++			want = level > safe ? safe : level;
++		} else if (t >= 800 && level > low) {
++			want = level - 1;
++		} else if (t < 700 && level < top) {
++			want = level + 1;
++		}
++		if (want != level) {
++			const int error = a618_gmu_dcvs(&gmu_io, want + 1);
++			if (changes++ < 100) {
++				printf("SWEET GPU: guard %d.%d C: %u -> %u kHz errno=%d\n", t / 10, t < 0 ? 0 : t % 10,
++				    a618_gpu_levels[level].khz, a618_gpu_levels[want].khz, error);
++			}
++			if (error == ETIMEDOUT) {
++				printf("SWEET GPU: guard stopped, the GMU did not answer\n");
++				break;
++			}
++			if (!error) {
++				level = want;
++			}
++		}
++		if (tick % 30 == 0) {
++			printf("SWEET GPU: die %d.%d C, hottest %d.%d C, %u kHz\n", t / 10, t < 0 ? 0 : t % 10,
++			    hottest / 10, hottest < 0 ? 0 : hottest % 10, a618_gpu_levels[level].khz);
++			hottest = -1000;
++		}
++		uint64_t deadline;
++		clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
++		(void)assert_wait_deadline(&chan, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
 +static void
 +sweet_gpu_raise_clock(vm_offset_t core, vm_offset_t gmu)
 +{
@@ -8222,6 +8316,16 @@ index 0000000..a38e74f
 +		int back = a618_gmu_dcvs(&gmu_io, 1);
 +		printf("SWEET ADRENO: DCVS restore index 1 errno=%d measured=%u kHz\n",
 +		    back, sweet_gpu_measure_khz(core));
++	}
++	if (!error) {
++		thread_t guard;
++		sweet_gpu_guard_gmu = gmu;
++		if (kernel_thread_start(sweet_gpu_guard_thread, NULL, &guard) == KERN_SUCCESS) {
++			thread_deallocate(guard);
++		} else if (a618_gpu_levels[top].khz > 565000u) {
++			printf("SWEET GPU: no guard thread; GPU back to a lower level errno=%d\n",
++			    a618_gmu_dcvs(&gmu_io, top));
++		}
 +	}
 +}
 +
@@ -12762,7 +12866,7 @@ index 2545cf9..37f20d8 100644
  }
  
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index a0db7ab..7254311 100644
+index a0db7ab..49cbdc9 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -25,7 +25,7 @@
@@ -12774,14 +12878,15 @@ index a0db7ab..7254311 100644
   * sends (count, mach_absolute_time, 0) as 32-bit halves to clients that
   * enabled it, through the port they registered (IOConnectSetNotificationPort).
   *
-@@ -49,7 +49,30 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+@@ -49,7 +49,31 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
  #include <IOKit/system.h>
  #include <pexpert/pexpert.h>
  #include <kern/clock.h>
 +#include <kern/thread.h>
  #include <sys/proc.h>
 +#include "unixnu/NativeAdrenoMemory.h"
-+extern "C" int sweet_native_adreno_cpu_present_begin(uint32_t swap_fence);
++extern "C" int sweet_native_adreno_cpu_present_begin(uint32_t swap_fence, const uint64_t *pages, unsigned count);
++extern "C" void sweet_nap_us(uint32_t us);      /* SweetNativeAdrenoClient.cpp: sleep without timer coalescing */
 +extern "C" uint32_t sweet_native_adreno_last_fence(void);
 +extern "C" void sweet_native_adreno_cpu_present_end(int state);
 +extern "C" bool sweet_bind_current_thread(int cpu);
@@ -12805,7 +12910,7 @@ index a0db7ab..7254311 100644
  
  enum {
  	kSweetFBGetLayerDefaultSurface  = 3,
-@@ -68,12 +91,15 @@ enum {
+@@ -68,12 +92,15 @@ enum {
  #define SWEET_FB_LAYERS                 4
  #define SWEET_FB_NOTIFY_TYPES           8
  #define SWEET_FB_NOTIFY_VSYNC           5
@@ -12825,7 +12930,7 @@ index a0db7ab..7254311 100644
  #define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
  /*
   * The iOS userland only has status bar / layout data for real iPhone
-@@ -103,6 +129,8 @@ class AppleCLCD : public IOMobileFramebuffer {
+@@ -103,6 +130,8 @@ class AppleCLCD : public IOMobileFramebuffer {
  	uint64_t            fVsyncCount;
  
  	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
@@ -12834,11 +12939,20 @@ index a0db7ab..7254311 100644
  
  public:
  	uint64_t      fPhys;
-@@ -118,7 +146,33 @@ public:
+@@ -118,7 +147,42 @@ public:
  	bool          fConsolePaused;
  	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
  	bool          fDirty;
 -	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
++	/* v26: the surfaces of the pending and the presenting swap are retained and, until copied, counted
++	 * in use; SwapWait tells CoreAnimation the truth about them (it used to answer "free" always). */
++	SweetSurface *fPendingSurf[SWEET_FB_LAYERS], *fPresentSurf[SWEET_FB_LAYERS];
++	bool          fPendingUsed, fPresentUsed;
++	bool          fPresenting;
++	bool          fSwapWaitOn;            /* sweetswapwait=0: always "free", as before */
++	uint32_t      fPendingID, fPresentID;
++	uint32_t      fSwapWaiters;
++	uint64_t      fStatsDropped, fStatsWaits, fStatsWaitBusy;
 +	uint32_t      fPresentHz, fTimerHz, fPresentPhase;
 +	uint64_t      fVsyncPeriod, fNextVsync;
 +	uint64_t      fStatsStart, fStatsCallbacks, fStatsPresents, fStatsMissed;
@@ -12869,7 +12983,20 @@ index a0db7ab..7254311 100644
  	bool          fPowerOff;      /* RequestPowerChange(0) */
  	uint32_t      fFadeStep;      /* fade-out steps done while off */
  	uint32_t      fWakeTicks;     /* vsync ticks since wake while the backlight is still pending, 0 = none */
-@@ -187,12 +241,25 @@ AppleCLCD::start(IOService *provider)
+@@ -127,6 +191,12 @@ public:
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
++	IOReturn swapWait(uint32_t id, uint32_t flags);
++	bool swapBusyLocked(uint32_t id);
++	static void useSurfaces(SweetSurface **surf, int32_t delta);
++	void takePendingLocked(void);
++	void presentDone(void);
++	uint64_t vsyncAlign(uint64_t next);
+ 	void present(const uint8_t *rec);
+ };
+ 
+@@ -187,12 +257,25 @@ AppleCLCD::start(IOService *provider)
  	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
  	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
  	fWorkLoop = IOWorkLoop::workLoop();
@@ -12896,7 +13023,7 @@ index a0db7ab..7254311 100644
  	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
  	if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
  		IOLog("SWEET FB: no vsync timer\n");
-@@ -200,26 +267,127 @@ AppleCLCD::start(IOService *provider)
+@@ -200,26 +283,180 @@ AppleCLCD::start(IOService *provider)
  	}
  	uint32_t hz = 10;
  	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
@@ -12912,6 +13039,12 @@ index a0db7ab..7254311 100644
 +	fStatsStart = mach_absolute_time();
 +	fStatsCallbacks = fStatsPresents = fStatsMissed = 0;
 +	fStatsPresentUs = fStatsPresentMaxUs = fStatsCoalesced = 0;
++	int swapwait = 1;
++	PE_parse_boot_argn("sweetswapwait", &swapwait, sizeof(swapwait));
++	fSwapWaitOn = swapwait != 0;
++	/* Short sleeps must be short while the screen is on; sweet_dark_set() turns this back on in the dark. */
++	extern boolean_t mach_timer_coalescing_enabled;
++	mach_timer_coalescing_enabled = FALSE;
 +	fPresentRequested = false;
 +	fNextVsync = fStatsStart + fVsyncPeriod;
  	fWakeTicks = 0;
@@ -12964,6 +13097,9 @@ index a0db7ab..7254311 100644
 +			fNextVsync = now + slow;
 +		}
 +	}
++	else {
++		fNextVsync = vsyncAlign(fNextVsync);
++	}
 +	if (fNextVsync <= now) {
 +		uint64_t skipped = (now - fNextVsync) / fVsyncPeriod + 1;
 +		fNextVsync += skipped * fVsyncPeriod;
@@ -12982,11 +13118,14 @@ index a0db7ab..7254311 100644
 +		const uint64_t swaps = __atomic_exchange_n(&fStatsSwaps, 0, __ATOMIC_RELAXED);
 +		const uint64_t beam_us = __atomic_exchange_n(&fStatsBeamUs, 0, __ATOMIC_RELAXED);
 +		const uint64_t beam_skips = __atomic_exchange_n(&fStatsBeamSkips, 0, __ATOMIC_RELAXED);
-+		IOLog("SWEET FB: timing window_ms=%llu callbacks=%llu present_calls=%llu missed_deadlines=%llu target=%u Hz present_avg_us=%llu present_max_us=%llu coalesced=%llu swaps=%llu gate_avg_us=%llu acquire_avg_us=%llu copy_avg_us=%llu beam_avg_us=%llu beam_skips=%llu\n",
++		IOLog("SWEET FB: timing window_ms=%llu callbacks=%llu present_calls=%llu missed_deadlines=%llu target=%u Hz present_avg_us=%llu present_max_us=%llu coalesced=%llu swaps=%llu gate_avg_us=%llu acquire_avg_us=%llu copy_avg_us=%llu beam_avg_us=%llu beam_skips=%llu dropped=%llu waits=%llu busy=%llu\n",
 +		    elapsed / NSEC_PER_MSEC, fStatsCallbacks, presents,
 +		    fStatsMissed, fPresentHz, presents ? present_us / presents : 0, present_max, coalesced, swaps,
 +		    presents ? gate_us / presents : 0, presents ? acquire_us / presents : 0, presents ? copy_us / presents : 0,
-+		    presents ? beam_us / presents : 0, beam_skips);
++		    presents ? beam_us / presents : 0, beam_skips,
++		    __atomic_exchange_n(&fStatsDropped, 0, __ATOMIC_RELAXED),
++		    __atomic_exchange_n(&fStatsWaits, 0, __ATOMIC_RELAXED),
++		    __atomic_exchange_n(&fStatsWaitBusy, 0, __ATOMIC_RELAXED));
 +		uint64_t ui_little = 0, ui_big = 0, pulls = 0, leaves = 0;
 +		sweet_sched_take_stats(&ui_little, &ui_big, &pulls, &leaves);
 +		IOLog("SWEET SCHED: window_ms=%llu ui_run_us a55=%llu a76=%llu big_pulls=%llu big_leaves=%llu\n",
@@ -12995,6 +13134,42 @@ index a0db7ab..7254311 100644
 +		fStatsCallbacks = fStatsMissed = 0;
 +	}
 +	fVsync->wakeAtTime(fNextVsync);
++}
++
++/* The software vsync slowly drifts against the panel and CoreAnimation then paces frames that miss every
++ * few refreshes. With the panel's line counter at hand, move the tick (at most 0.1 ms per frame) to the
++ * end of the active scan: just past the window in which a frame can be copied, so the next frame has
++ * the longest time to be drawn before its own window. */
++uint64_t
++AppleCLCD::vsyncAlign(uint64_t next)
++{
++	if (!__atomic_load_n(&fBeam, __ATOMIC_ACQUIRE) || fPowerOff || fTimerHz != 60 || fPresentHz != 60) {
++		return next;
++	}
++	const uint32_t line = fIntf[INTF_LINE_COUNT / 4];
++	if (line >= fBeamTotal) {
++		return next;            /* vertical blanking: no position to read */
++	}
++	const uint64_t now = mach_absolute_time();
++	const uint32_t ahead = line < fBeamLast ? fBeamLast - line : fBeamTotal - line + fBeamLast;
++	uint64_t ticks;
++	nanoseconds_to_absolutetime((uint64_t)ahead * fBeamLineNs, &ticks);
++	const int64_t period = (int64_t)fVsyncPeriod;
++	int64_t error = ((int64_t)(now + ticks - next)) % period;
++	if (error > period / 2) {
++		error -= period;
++	} else if (error < -period / 2) {
++		error += period;
++	}
++	uint64_t limit;
++	nanoseconds_to_absolutetime(100 * NSEC_PER_USEC, &limit);
++	int64_t step = error / 8;
++	if (step > (int64_t)limit) {
++		step = (int64_t)limit;
++	} else if (step < -(int64_t)limit) {
++		step = -(int64_t)limit;
++	}
++	return (uint64_t)((int64_t)next + step);
 +}
 +
 +/* Pollers slow down or restart, CPU clocks change (sweetdark=0: no-op); on wake the tick restarts now. */
@@ -13014,7 +13189,12 @@ index a0db7ab..7254311 100644
  {
 +	(void)sender;
  	AppleCLCD *fb = (AppleCLCD *)owner;
++	/* CoreAnimation computes positions from this time: give it the even schedule, not the moment this
++	 * thread happened to run (the jitter showed as uneven motion). */
  	uint64_t now = mach_absolute_time();
++	if (fb->fNextVsync <= now && now - fb->fNextVsync < fb->fVsyncPeriod) {
++		now = fb->fNextVsync;
++	}
  	uint64_t count = ++fb->fVsyncCount;
 +	sweet_native_adreno_sample_busy();
 +	++fb->fStatsCallbacks;
@@ -13027,7 +13207,7 @@ index a0db7ab..7254311 100644
  	uint64_t values[6] = {
  		(uint32_t)count, (uint32_t)(count >> 32),
  		(uint32_t)now, (uint32_t)(now >> 32),
-@@ -239,6 +407,16 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -239,6 +476,16 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  			fb->fFadeStep = step + 1;
  		}
  		IOLockUnlock(fb->fLock);
@@ -13044,7 +13224,7 @@ index a0db7ab..7254311 100644
  		if (step <= 6) {
  			for (uint32_t y = 0; y < fb->fHeight; y++) {
  				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
-@@ -251,28 +429,103 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -251,28 +498,101 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  				(void)sweet_backlight_set(0);
  			}
  		}
@@ -13063,9 +13243,7 @@ index a0db7ab..7254311 100644
 +	bool flush = fb->fDirty && presentDue;
 +	if (flush && !fb->fPresentThreaded) {
 +		/* Previous behaviour: this tick waits for the GPU and copies. */
-+		memcpy(fb->fPresentRec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
-+			fb->fPresentFence = fb->fPendingFence;
-+		fb->fDirty = false;
++		fb->takePendingLocked();
  	}
  	IOLockUnlock(fb->fLock);
 -	if (rec != NULL) {
@@ -13076,6 +13254,7 @@ index a0db7ab..7254311 100644
 +	} else if (flush) {
 +		const uint64_t began = mach_absolute_time();
 +		fb->present(fb->fPresentRec);
++		fb->presentDone();
 +		uint64_t ns = 0;
 +		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
 +		const uint64_t us = ns / NSEC_PER_USEC;
@@ -13138,9 +13317,7 @@ index a0db7ab..7254311 100644
 +		bool take = false;
 +		IOLockLock(fb->fLock);
 +		if (fb->fDirty && !fb->fPowerOff) {
-+			memcpy(fb->fPresentRec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
-+			fb->fPresentFence = fb->fPendingFence;
-+			fb->fDirty = false;
++			fb->takePendingLocked();
 +			take = true;
 +		}
 +		IOLockUnlock(fb->fLock);
@@ -13149,6 +13326,7 @@ index a0db7ab..7254311 100644
 +		}
 +		const uint64_t began = mach_absolute_time();
 +		fb->present(fb->fPresentRec);
++		fb->presentDone();
 +		uint64_t ns = 0;
 +		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
 +		const uint64_t us = ns / NSEC_PER_USEC;
@@ -13162,7 +13340,7 @@ index a0db7ab..7254311 100644
  }
  
  void
-@@ -308,25 +561,229 @@ static uint64_t sweet_fb_swap_count;
+@@ -308,25 +628,374 @@ static uint64_t sweet_fb_swap_count;
  /* Copy each enabled layer's surface into the panel memory (no scaling). */
  /*
   * A swap only records the frame: copying 10 MB into the panel on every
@@ -13177,17 +13355,136 @@ index a0db7ab..7254311 100644
  AppleCLCD::swap(const uint8_t *rec)
  {
 +	const uint32_t fence = sweet_native_adreno_last_fence();
++	const uint32_t mask = get32(rec, 0x104);
++	SweetSurface *surf[SWEET_FB_LAYERS], *old[SWEET_FB_LAYERS];
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++		const uint32_t id = get32(rec, 0x54 + 4 * i);
++		surf[i] = (mask & (1u << i)) && id != 0 ? sweet_surface_copy(id) : NULL;
++	}
  	IOLockLock(fLock);
++	if (fDirty && !fPowerOff) {
++		__atomic_add_fetch(&fStatsDropped, 1, __ATOMIC_RELAXED);        /* the frame before was never shown */
++	}
++	if (fPendingUsed) {
++		useSurfaces(fPendingSurf, -1);
++	}
++	memcpy(old, fPendingSurf, sizeof(old));
++	memcpy(fPendingSurf, surf, sizeof(surf));
++	fPendingUsed = !fPowerOff;
++	if (fPendingUsed) {
++		useSurfaces(fPendingSurf, 1);
++	}
  	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++	fPendingID = get32(rec, 0x50);
 +	fPendingFence = fence;
  	fDirty = true;
++	/* The copy finds its own place in the refresh, so the frame need not wait for the next tick. */
++	const bool now = fPresentThreaded && __atomic_load_n(&fBeam, __ATOMIC_ACQUIRE) && !fPowerOff && fPresentHz >= 60;
++	if (fSwapWaiters) {
++		IOLockWakeup(fLock, &fSwapWaiters, false);
++	}
  	IOLockUnlock(fLock);
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++		OSSafeReleaseNULL(old[i]);
++	}
++	if (now) {
++		requestPresent();
++	}
 +	__atomic_add_fetch(&fStatsSwaps, 1, __ATOMIC_RELAXED);
  	if ((++sweet_fb_swap_count % 1000) == 0) {
  		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
  	}
  }
  
++void
++AppleCLCD::useSurfaces(SweetSurface **surf, int32_t delta)
++{
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++		sweet_surface_use(surf[i], 0, delta);
++	}
++}
++
++/* fLock held: the pending swap becomes the one being presented; its use counts move along. The pending
++ * record stays, without use counts, for the redraw at display on. Only one presenter runs at a time. */
++void
++AppleCLCD::takePendingLocked(void)
++{
++	memcpy(fPresentRec, fPending, SWEET_FB_SWAP_REC_SIZE);
++	fPresentFence = fPendingFence;
++	fPresentID = fPendingID;
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++		fPresentSurf[i] = fPendingSurf[i];
++		if (fPresentSurf[i] != NULL) {
++			fPresentSurf[i]->retain();
++		}
++	}
++	fPresentUsed = fPendingUsed;
++	fPendingUsed = false;
++	fPresenting = true;
++	fDirty = false;
++}
++
++void
++AppleCLCD::presentDone(void)
++{
++	SweetSurface *old[SWEET_FB_LAYERS];
++	IOLockLock(fLock);
++	if (fPresentUsed) {
++		useSurfaces(fPresentSurf, -1);
++		fPresentUsed = false;
++	}
++	memcpy(old, fPresentSurf, sizeof(old));
++	bzero(fPresentSurf, sizeof(fPresentSurf));
++	fPresenting = false;
++	if (fSwapWaiters) {
++		IOLockWakeup(fLock, &fSwapWaiters, false);
++	}
++	IOLockUnlock(fLock);
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++		OSSafeReleaseNULL(old[i]);
++	}
++}
++
++/* fLock held. The panel is copied, so a swap's buffers are free again once the copy is done. */
++bool
++AppleCLCD::swapBusyLocked(uint32_t id)
++{
++	if (fPowerOff) {
++		return false;
++	}
++	return (fDirty && (id == 0 || (int32_t)(id - fPendingID) >= 0)) ||
++	       (fPresenting && (id == 0 || (int32_t)(id - fPresentID) >= 0));
++}
++
++/* IOMobileFramebufferSwapWait*: flags bit 31 = only ask. Anything but success keeps CoreAnimation from
++ * drawing into that swap's buffer. Bounded: after two refreshes the answer is "busy", never a hang. */
++IOReturn
++AppleCLCD::swapWait(uint32_t id, uint32_t flags)
++{
++	if (!fSwapWaitOn) {
++		return kIOReturnSuccess;
++	}
++	uint64_t deadline;
++	clock_interval_to_deadline(34, NSEC_PER_MSEC, &deadline);
++	__atomic_add_fetch(&fStatsWaits, 1, __ATOMIC_RELAXED);
++	IOLockLock(fLock);
++	bool busy = swapBusyLocked(id);
++	while (busy && !(flags & 0x80000000u)) {
++		fSwapWaiters++;
++		const int woke = IOLockSleepDeadline(fLock, &fSwapWaiters, deadline, THREAD_ABORTSAFE);
++		fSwapWaiters--;
++		busy = swapBusyLocked(id);
++		if (woke != THREAD_AWAKENED) {
++			break;
++		}
++	}
++	IOLockUnlock(fLock);
++	if (busy) {
++		__atomic_add_fetch(&fStatsWaitBusy, 1, __ATOMIC_RELAXED);
++	}
++	return busy ? kIOReturnBusy : kIOReturnSuccess;
++}
++
 +/* Noncoherent A618 writes need a real physical cache acquire. The ARM64
 + * IOMemoryDescriptor coherent-I/O shortcut is only a barrier on this kernel.
 + * Surface descriptors remain prepared/pinned for the retained surface's life.
@@ -13226,7 +13523,8 @@ index a0db7ab..7254311 100644
 +		IOLog("SWEET FB: beam: INTF map failed\n");
 +		return;
 +	}
-+	for (unsigned i = 1; i <= 2; i++) {
++	/* joyeuse: sde-intf-off lists 0x6b000 (DP) and 0x6b800 (DSI) only; there is no INTF_2 to read. */
++	for (unsigned i = 1; i <= 1; i++) {
 +		volatile uint32_t *r = intf + i * 0x800 / 4;
 +		const uint32_t en = r[INTF_TIMING_ENGINE_EN / 4], hctl = r[INTF_HSYNC_CTL / 4];
 +		const uint32_t period = r[INTF_VSYNC_PERIOD_F0 / 4], vstart = r[INTF_DISPLAY_V_START_F0 / 4];
@@ -13294,7 +13592,15 @@ index a0db7ab..7254311 100644
 +		lines[i] = fIntf[INTF_LINE_COUNT / 4];
 +		IODelay(1000);
 +	}
-+	fBeam = fBeamLineNs != 0;
++	const uint64_t frame_ns = ns / frames;
++	if (fBeamLineNs != 0 && fTimerHz == 60 && frame_ns > 16000000 && frame_ns < 17400000) {
++		uint64_t ticks = 0;
++		nanoseconds_to_absolutetime(frame_ns, &ticks);
++		if (ticks != 0) {
++			__atomic_store_n(&fVsyncPeriod, ticks, __ATOMIC_RELEASE);       /* the panel's own rate */
++		}
++	}
++	__atomic_store_n(&fBeam, fBeamLineNs != 0, __ATOMIC_RELEASE);
 +	IOLog("SWEET FB: beam-raced copy %s: %u lines (active %u-%u), frame %llu us over %u frames, line %llu ns, samples %u %u %u %u\n",
 +	    fBeam ? "on" : "off", fBeamTotal, fBeamFirst, fBeamLast, ns / frames / 1000, frames, fBeamLineNs,
 +	    lines[0], lines[1], lines[2], lines[3]);
@@ -13355,7 +13661,13 @@ index a0db7ab..7254311 100644
 +		}
 +		const uint32_t at = line < fBeamTotal ? line : 0;
 +		const uint32_t ahead = at < from ? from - at : fBeamTotal - at + from;
-+		IODelay((unsigned)((uint64_t)ahead * scan / NSEC_PER_USEC) + 1);
++		/* The window is wide (milliseconds): sleep up to it instead of spinning on a big core. */
++		const uint32_t us = (uint32_t)((uint64_t)ahead * scan / NSEC_PER_USEC) + 1;
++		if (us > 150) {
++			sweet_nap_us(us);
++		} else {
++			IODelay(us);
++		}
 +	}
 +	uint64_t ns = 0;
 +	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
@@ -13380,11 +13692,22 @@ index a0db7ab..7254311 100644
 +	 * is held while waiting for GPU completion. Zero keeps early CPU boots. */
 +	struct PresentGate {
 +		int state;
-+		explicit PresentGate(uint32_t fence):state(sweet_native_adreno_cpu_present_begin(fence)) {}
++		PresentGate(uint32_t fence,const uint64_t *pages,unsigned count):
++		    state(sweet_native_adreno_cpu_present_begin(fence,pages,count)) {}
 +		~PresentGate(){if(state>0)sweet_native_adreno_cpu_present_end(state);}
 +	};
 +	const uint64_t gate_began = mach_absolute_time();
-+	PresentGate gate(fPresentFence);
++	/* The first page of every surface shown: the gate waits for the last GPU work that wrote them, not for
++	 * whatever the GPU was given since (CoreAnimation's next frame). */
++	uint64_t pages[SWEET_FB_LAYERS];
++	unsigned page_count = 0;
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++		if (fPresentSurf[i] != NULL && fPresentSurf[i]->memory != NULL) {
++			IOByteCount span = 0;
++			pages[page_count++] = fPresentSurf[i]->memory->getPhysicalSegment(0, &span, kIOMemoryMapperNone);
++		}
++	}
++	PresentGate gate(fPresentFence, pages, page_count);
 +	uint64_t gate_ns = 0;
 +	absolutetime_to_nanoseconds(mach_absolute_time() - gate_began, &gate_ns);
 +	__atomic_add_fetch(&fStatsGateUs, gate_ns / NSEC_PER_USEC, __ATOMIC_RELAXED);
@@ -13395,7 +13718,19 @@ index a0db7ab..7254311 100644
  	uint32_t mask = get32(rec, 0x104);
  
  
-@@ -406,21 +863,38 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -351,7 +1020,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (!(mask & (1u << layer)) || id == 0) {
+ 			continue;
+ 		}
+-		SweetSurface *s = sweet_surface_copy(id);
++		SweetSurface *s = fPresentSurf[layer];  /* retained since SwapEnd, even if its owner let go */
++		if (s != NULL) {
++			s->retain();
++		}
+ 		if (sweet_fb_swaps_logged < 16) {
+ 			sweet_fb_swaps_logged++;
+ 			IOLog("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
+@@ -406,21 +1078,38 @@ AppleCLCD::present(const uint8_t *rec)
  		    s->memory == NULL || last > s->memory->getLength()) {
  			src = 0;
  		}
@@ -13442,11 +13777,18 @@ index a0db7ab..7254311 100644
  		}
  		s->release();
  	}
-@@ -566,8 +1040,12 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -566,12 +1255,27 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  				fFB->fFadeStep = 0;
  				fFB->fWakeTicks = off ? 0 : 1;  /* on: backlight follows the redrawn frame */
  				fFB->fDirty = true;     /* on: redraw the latest frame */
++				if (fFB->fSwapWaiters) {
++					IOLockWakeup(fFB->fLock, &fFB->fSwapWaiters, false);
++				}
 +				if (off) {
++					if (fFB->fPendingUsed) {
++						AppleCLCD::useSurfaces(fFB->fPendingSurf, -1);
++						fFB->fPendingUsed = false;
++					}
 +					fFB->fOffAt = mach_absolute_time();
 +				}
  			}
@@ -13455,6 +13797,14 @@ index a0db7ab..7254311 100644
  			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
  		}
  		break;
+ 	case kSweetFBSwapWait:
++		/* [swap id, flags, timeout] (iOS 16.7 framework) */
++		ret = fFB->swapWait(args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0,
++		    args->scalarInputCount > 1 ? (uint32_t)args->scalarInput[1] : 0);
++		break;
+ 	default:
+ 		break;
+ 	}
 diff --git a/iokit/Kernel/arm/SweetGMUProbe.cpp b/iokit/Kernel/arm/SweetGMUProbe.cpp
 deleted file mode 100644
 index aa698cd..0000000
@@ -14686,10 +15036,10 @@ index 0000000..c229b89
 +}
 diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
 new file mode 100644
-index 0000000..b60cdc9
+index 0000000..6adcce7
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
-@@ -0,0 +1,661 @@
+@@ -0,0 +1,718 @@
 +/* SPDX-License-Identifier: MIT
 + * IOKit transport for the real NativeAdreno ABI. One compositor connection,
 + * one resource gate, synchronous quiescence before VM edits/cache publication.
@@ -14735,6 +15085,8 @@ index 0000000..b60cdc9
 + bool pipeline=true;   // sweetpipeline=0 restores a full drain before every submit/map
 + bool present_locked=false;   // sweetpresentlock=1: present holds the lock across drain and copy
 + bool present_swap_fence=false;   // sweetpresentfence=1: wait for the SwapEnd-time fence
++ bool free_drains=false;   // sweetfreedrain=1: freeing any object waits for the whole GPU, as before v26
++ bool legacy_jobs=false;   // a job that holds only its IBs was submitted: frees must drain
 + bool wait_unlocked=true;   // sweetwaitlock=1: WaitFence spins with the lock held, as before 0144
 + /* Slot 0 is backboardd's original window. Extra slots are separate 256 MiB
 +  * windows of the same 2 GiB arena above it, each with its own queue range
@@ -14798,6 +15150,27 @@ index 0000000..b60cdc9
 + * after the frame's render output, and present() still does the physical
 + * cache acquire. 0127 hardware: holding the lock 15-22ms per present
 + * serialized CoreAnimation's submissions behind the copy. */
++/* Sleep about us microseconds. Ordinary timed waits are coalesced and may wake many ms late. */
++extern "C" void sweet_nap_us(uint32_t us)
++{
++ static char channel;
++ uint64_t ticks=0;nanoseconds_to_absolutetime((uint64_t)us*NSEC_PER_USEC,&ticks);
++ assert_wait_deadline_with_leeway((event_t)&channel,THREAD_UNINT,TIMEOUT_URGENCY_SYS_CRITICAL,
++   mach_absolute_time()+ticks,0);
++ thread_block(THREAD_CONTINUE_NULL);
++}
++/* The newest submission that may write each recently drawn IOSurface. backend.lock held for both. */
++namespace {
++struct SurfaceWrite {uint64_t physical;uint32_t fence;} surface_writes[64];
++unsigned surface_write_next;
++uint64_t gate_known,gate_unknown;
++}
++extern "C" void sweet_native_adreno_note_write(uint64_t physical,uint32_t fence)
++{
++ if(!physical)return;
++ for(auto &w:surface_writes)if(w.physical==physical) {w.fence=fence;return;}
++ surface_writes[surface_write_next++%64]={physical,fence};
++}
 +/* Newest fence handed out (0 before publication); read without the lock:
 + * a monotonic counter, used only to pick a wait target. */
 +extern "C" uint32_t sweet_native_adreno_last_fence(void)
@@ -14808,7 +15181,7 @@ index 0000000..b60cdc9
 +/* swap_fence: sweet_native_adreno_last_fence() when SwapEnd recorded the frame.
 + * sweetpresentfence=1 waits for that one (the frame being shown) instead of
 + * the newest fence, which may belong to CoreAnimation's next frame. */
-+extern "C" int sweet_native_adreno_cpu_present_begin(uint32_t swap_fence)
++extern "C" int sweet_native_adreno_cpu_present_begin(uint32_t swap_fence,const uint64_t *pages,unsigned count)
 +{
 + if(!__atomic_load_n(&presentation_ready,__ATOMIC_ACQUIRE) || !backend.cpu_present)return 0;
 + const uint64_t began=backend.clock.now_us(backend.clock.cookie);
@@ -14832,7 +15205,20 @@ index 0000000..b60cdc9
 + IOLockLock(backend.lock);
 + const bool ok=healthy();
 + const uint32_t newest=ok?backend.ring->lastSubmitted():0;
-+ const uint32_t target=backend.present_swap_fence && swap_fence && swap_fence-newest>0x80000000u?swap_fence:newest;
++ uint32_t target=backend.present_swap_fence && swap_fence && swap_fence-newest>0x80000000u?swap_fence:newest;
++ // v26: only the work that wrote the surfaces being shown. All of them known, or the old rule.
++ if(ok && count && !backend.present_swap_fence) {
++  uint32_t last=0;bool known=true;
++  for(unsigned i=0;i<count && known;i++) {
++   known=false;
++   for(const auto &w:surface_writes)if(w.physical && w.physical==pages[i]) {
++    known=true;
++    if(!last || w.fence-last<0x80000000u)last=w.fence;
++    break;
++   }
++  }
++  if(known && last) {target=last;++gate_known;}else ++gate_unknown;
++ }
 + IOLockUnlock(backend.lock);
 + IOReturn result=ok?kIOReturnSuccess:kIOReturnIOError;
 + while(ok && target) {
@@ -14841,7 +15227,7 @@ index 0000000..b60cdc9
 +  IOLockUnlock(backend.lock);
 +  if(result!=kIOReturnTimeout)break;
 +  if(backend.clock.now_us(backend.clock.cookie)-began>=1000000)break;
-+  IODelay(50);
++  sweet_nap_us(100);
 + }
 + if(++presents<=4 || presents%120==0)
 +  IOLog("SWEET RENDER: CPU present gate %u fence=%u wait_us=%llu result=%#x unlocked\n",presents,target,
@@ -14907,6 +15293,8 @@ index 0000000..b60cdc9
 +   (now-window_began_us)/1000,sampled?busy_samples*100/sampled:0,sampled,locked_samples,
 +   lock_takes?lock_wait_us/lock_takes:0,lock_wait_max_us,wait_polls,native_adreno_pool_stats[3],native_adreno_pool_stats[4],
 +   native_adreno_pool_stats[1],native_adreno_pool_stats[2],line);
++ IOLog("SWEET RENDER: present gate known=%llu newest=%llu legacy=%d\n",gate_known,gate_unknown,backend.legacy_jobs);
++ gate_known=gate_unknown=0;
 + if(rbbm_samples) {
 +  char blocks[400];size_t n=0;
 +  for(unsigned b=0;b<24 && n<sizeof blocks-16;b++)if(rbbm_bits[b]*100/rbbm_samples>=3)
@@ -15121,7 +15509,7 @@ index 0000000..b60cdc9
 +     IOLockUnlock(backend.lock);return result;
 +    }
 +    IOLockUnlock(backend.lock);
-+    IODelay(20);
++    if(now-began<60)IODelay(20);else sweet_nap_us(100);   // a spinning waiter kept the big core from the next frame
 +   }
 +  }
 + }
@@ -15136,7 +15524,24 @@ index 0000000..b60cdc9
 + // TLB invalidate and the full clean are safe beside running work, and every
 + // job keeps its own fence and references. Pipelining is what lets the CPU
 + // encode frame N+1 while the A618 executes frame N.
-+ const bool drains=selector==NativeAdrenoMethodBoFree ||
++ // Jobs of SubmitResources hold every object they use, so a free only has to
++ // wait for the jobs holding that very object (v26). It used to wait for the
++ // whole GPU with the lock held, ~12 ms per freed texture, stalling all drawing.
++ bool free_drain=selector==NativeAdrenoMethodBoFree;
++ if(free_drain && !backend.free_drains && !backend.legacy_jobs) {
++  NativeAdrenoAbiBoFree request{};memcpy(&request,args->structureInput,sizeof request);
++  for(;;) {
++   if(backend.submit->retireCompleted()!=kIOReturnSuccess)break;
++   if(!core_->heldByJob(request.handle)) {free_drain=false;break;}
++   if(backend.clock.now_us(backend.clock.cookie)-began>=500000)break;   // let the drain decide
++   IOLockUnlock(backend.lock);
++   sweet_nap_us(200);
++   IOLockLock(backend.lock);
++   if(!mounted_ || closed_ || !healthy()) {IOLockUnlock(backend.lock);return kIOReturnNotReady;}
++  }
++ }
++ if(selector==NativeAdrenoMethodSubmit)backend.legacy_jobs=true;
++ const bool drains=free_drain ||
 +     (!backend.pipeline && (selector==NativeAdrenoMethodBoMap || selector==NativeAdrenoMethodSubmit ||
 +      selector==NativeAdrenoMethodSubmitResources));
 + if(drains)
@@ -15313,6 +15718,8 @@ index 0000000..b60cdc9
 + native_adreno_import_sync_below=(uint64_t)below_kib<<10;
 + IOLog("SWEET RENDER: imported BO cache sync by %s (sweetimportsync=%d), kernel still maintains imports below %u KiB\n",
 +   import_sync?"kernel at every submit/completion":"client per command",import_sync,below_kib);
++ int free_drain=0;PE_parse_boot_argn("sweetfreedrain",&free_drain,sizeof(free_drain));
++ backend.free_drains=free_drain!=0;
 + int swap_fence=0;PE_parse_boot_argn("sweetpresentfence",&swap_fence,sizeof(swap_fence));
 + backend.present_swap_fence=swap_fence!=0;
 + int present_locked=0;PE_parse_boot_argn("sweetpresentlock",&present_locked,sizeof(present_locked));
@@ -15769,7 +16176,7 @@ index 3ae90c9..48fb126 100644
  	return 0;               /* notification-only types */
  }
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
-index 7f90c56..d591ef7 100644
+index 7f90c56..4a46f84 100644
 --- a/iokit/Kernel/arm/SweetSurface.cpp
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
 @@ -39,6 +39,7 @@
@@ -15780,7 +16187,19 @@ index 7f90c56..d591ef7 100644
  
  enum {
  	kSweetSurfaceCreate             = 0,
-@@ -84,6 +85,7 @@ SweetSurface::free()
+@@ -65,6 +66,11 @@ enum {
+ #define SWEET_SURFACE_ROW_ALIGN         64
+ #define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
++/* u32 per category. IOSurface.framework 16.7: IOSurfaceClientIsInUse is *(u64 *)(state + 0x18) != 0,
++ * IsInUseForAnyOtherCategory looks at the two halves. Clients map the page read-only and call the
++ * trap when their own count goes 0 -> 1 or 1 -> 0, so the kernel keeps clients per category here. */
++#define SWEET_SURFACE_STATE_USE         0x18
++#define SWEET_SURFACE_USE_CATEGORIES    2
+ #define kIOSurfaceLockReadOnly          0x1
+ 
+ static IOLock       *sweet_surface_lock;
+@@ -84,6 +90,7 @@ SweetSurface::free()
  		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
  	}
  	OSSafeReleaseNULL(kernelMap);
@@ -15788,7 +16207,7 @@ index 7f90c56..d591ef7 100644
  	OSSafeReleaseNULL(memory);
  	OSSafeReleaseNULL(state);
  	OSObject::free();
-@@ -98,7 +100,7 @@ SweetSurface::kernelAddress()
+@@ -98,7 +105,7 @@ SweetSurface::kernelAddress()
  	}
  	IOLockLock(sweet_surface_lock);
  	if (kernelMap == NULL && memory != NULL) {
@@ -15797,7 +16216,24 @@ index 7f90c56..d591ef7 100644
  	}
  	IOLockUnlock(sweet_surface_lock);
  	return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() : 0;
-@@ -276,6 +278,16 @@ sweet_row_bytes(uint32_t width, uint32_t ew, uint32_t bpe)
+@@ -110,6 +117,16 @@ sweet_surface_seed(SweetSurface *s)
+ 	return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_SEED);
+ }
+ 
++void
++sweet_surface_use(SweetSurface *s, uint32_t category, int32_t delta)
++{
++	if (s == NULL || s->state == NULL || category >= SWEET_SURFACE_USE_CATEGORIES) {
++		return;
++	}
++	OSAddAtomic(delta, (volatile SInt32 *)((uint8_t *)s->state->getBytesNoCopy() +
++	    SWEET_SURFACE_STATE_USE + 4 * category));
++}
++
+ /*
+  * Give the surface an id and a table slot; the table holds one retain and a
+  * user count (creators, client mappings, kernel holders). Lock held.
+@@ -276,6 +293,16 @@ sweet_row_bytes(uint32_t width, uint32_t ew, uint32_t bpe)
  	return (uint32_t)((row + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(SWEET_SURFACE_ROW_ALIGN - 1));
  }
  
@@ -15814,7 +16250,7 @@ index 7f90c56..d591ef7 100644
  /* Geometry from the creation properties (IOSurface.h keys). */
  static IOReturn
  sweet_surface_layout(SweetSurface *s, OSDictionary *props)
-@@ -294,11 +306,60 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+@@ -294,11 +321,60 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
  	    s->bytesPerElement > 64 || s->elementWidth == 0 || s->elementHeight == 0) {
  		return kIOReturnBadArgument;
  	}
@@ -15877,7 +16313,7 @@ index 7f90c56..d591ef7 100644
  	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
  
  	OSArray *planes = OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
-@@ -336,6 +397,15 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+@@ -336,6 +412,15 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
  		s->planeCount = planes->getCount();
  	}
  
@@ -15893,7 +16329,40 @@ index 7f90c56..d591ef7 100644
  	uint64_t alloc = sweet_dict_u32(props, "IOSurfaceAllocSize", 0);
  	if (alloc < end) {
  		alloc = end;
-@@ -527,7 +597,8 @@ IOSurfaceRootUserClient::addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool
+@@ -357,6 +442,7 @@ public:
+ 	IOMemoryMap  *data;
+ 	IOMemoryMap  *state;
+ 	uint32_t      count;
++	uint32_t      use[SWEET_SURFACE_USE_CATEGORIES];        /* this client's share of the use counts */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+@@ -370,6 +456,13 @@ SweetSurfaceRef::free()
+ 	OSSafeReleaseNULL(data);
+ 	OSSafeReleaseNULL(state);
+ 	if (surface != NULL) {
++		/* A client that died or let go while using the surface no longer uses it. */
++		for (uint32_t c = 0; c < SWEET_SURFACE_USE_CATEGORIES; c++) {
++			if (use[c] != 0) {
++				sweet_surface_use(surface, c, -(int32_t)use[c]);
++				use[c] = 0;
++			}
++		}
+ 		sweet_surface_put(surface);
+ 		surface->release();
+ 		surface = NULL;
+@@ -420,7 +513,9 @@ public:
+ 	    void *reference) APPLE_KEXT_OVERRIDE;
+ 	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
+ 
+-	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
++	IOReturn useCount(void *id, void *category, bool add);
++	IOReturn trapIncrementUse(void *id, void *category, void *, void *, void *, void *);
++	IOReturn trapDecrementUse(void *id, void *category, void *, void *, void *, void *);
+ 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+@@ -527,7 +622,8 @@ IOSurfaceRootUserClient::addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool
  	s->retain();
  	ref->surface = s;
  	ref->count = 1;
@@ -15903,7 +16372,7 @@ index 7f90c56..d591ef7 100644
  	ref->state = s->state->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
  	if (ref->data == NULL || ref->state == NULL) {
  		ref->release();
-@@ -590,7 +661,9 @@ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
+@@ -590,7 +686,9 @@ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
  		const struct sweet_surface_plane *pl = &s->planes[i];
  		put32(p, 0x00, pl->width);
  		put32(p, 0x04, pl->height);
@@ -15914,7 +16383,7 @@ index 7f90c56..d591ef7 100644
  		put32(p, 0x0c, pl->offset);
  		put32(p, 0x14, pl->size);
  		memcpy(p + 0x18, &pl->bytesPerElement, 2);
-@@ -633,6 +706,28 @@ IOSurfaceRootUserClient::returnSurface(SweetSurface *s, IOExternalMethodArgument
+@@ -633,6 +731,28 @@ IOSurfaceRootUserClient::returnSurface(SweetSurface *s, IOExternalMethodArgument
  		ret = kIOReturnNoMemory;
  	} else {
  		sweet_surface_fill_result(s, ref, out);
@@ -15943,7 +16412,7 @@ index 7f90c56..d591ef7 100644
  		if (existing) {
  			put64(out, 0x00, ~0ULL);        /* "already yours": use the cached client */
  		}
-@@ -684,7 +779,27 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+@@ -684,7 +804,27 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
  	}
  	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
  	ret = sweet_surface_layout(s, props);
@@ -15972,7 +16441,7 @@ index 7f90c56..d591ef7 100644
  		IOBufferMemoryDescriptor *mem = NULL;
  		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
  		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
-@@ -739,6 +854,9 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+@@ -739,6 +879,9 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
  	}
  	case kSweetSurfaceCreate:
  		return create(args);
@@ -15982,8 +16451,72 @@ index 7f90c56..d591ef7 100644
  	case kSweetSurfaceLookup: {
  		SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
  		IOReturn ret = kIOReturnNotFound;
+@@ -785,11 +928,49 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 	}
+ }
+ 
++/* Until v26 this did nothing, so IOSurfaceIsInUse was always false and CoreAnimation reused
++ * images and window buffers another process was still reading or writing. */
+ IOReturn
+-IOSurfaceRootUserClient::trapUseCount(__unused void *id, __unused void *category,
+-    void *, void *, void *, void *)
++IOSurfaceRootUserClient::useCount(void *id, void *category, bool add)
+ {
+-	return kIOReturnSuccess;
++	static int enabled = -1;
++	if (enabled < 0) {
++		int value = 1;
++		PE_parse_boot_argn("sweetsurfuse", &value, sizeof(value));
++		enabled = value != 0;
++	}
++	const uint32_t c = (uint32_t)(uintptr_t)category;
++	if (!enabled) {
++		return kIOReturnSuccess;
++	}
++	if (c >= SWEET_SURFACE_USE_CATEGORIES) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(fLock);
++	SweetSurfaceRef *ref = findRef((uint32_t)(uintptr_t)id, NULL);
++	if (ref != NULL) {
++		if (add) {
++			ref->use[c]++;
++			sweet_surface_use(ref->surface, c, 1);
++		} else if (ref->use[c] != 0) {
++			ref->use[c]--;
++			sweet_surface_use(ref->surface, c, -1);
++		}
++	}
++	IOLockUnlock(fLock);
++	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapIncrementUse(void *id, void *category, void *, void *, void *, void *)
++{
++	return useCount(id, category, true);
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapDecrementUse(void *id, void *category, void *, void *, void *, void *)
++{
++	return useCount(id, category, false);
+ }
+ 
+ static IOReturn
+@@ -862,8 +1043,8 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
+ }
+ 
+ static IOExternalTrap sweet_surface_traps[] = {
+-	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+-	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapIncrementUse },
++	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapDecrementUse },
+ 	[kSweetSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
+ 	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
+ 	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
 diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
-index fbcdfac..5c08eed 100644
+index fbcdfac..f6fddea 100644
 --- a/iokit/Kernel/arm/SweetSurface.h
 +++ b/iokit/Kernel/arm/SweetSurface.h
 @@ -40,6 +40,9 @@ public:
@@ -15995,6 +16528,17 @@ index fbcdfac..5c08eed 100644
 +
  	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
  	void free() APPLE_KEXT_OVERRIDE;
+ 
+@@ -47,6 +50,10 @@ public:
+ 	uintptr_t kernelAddress();
+ };
+ 
++/* Adds delta to the surface's in-use count (category 0 or 1) that IOSurfaceIsInUse
++ * reads from the shared state page. Every +1 needs its -1. */
++void sweet_surface_use(SweetSurface *surface, uint32_t category, int32_t delta);
++
+ /* Retained surface for an id, or NULL. */
+ SweetSurface *sweet_surface_copy(uint32_t id);
  
 diff --git a/iokit/Kernel/arm/unixnu/AdrenoPM4.cpp b/iokit/Kernel/arm/unixnu/AdrenoPM4.cpp
 new file mode 100644
@@ -20076,10 +20620,10 @@ index 0000000..4366105
 +#endif
 diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.cpp b/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.cpp
 new file mode 100644
-index 0000000..7ed8582
+index 0000000..bb5d5d8
 --- /dev/null
 +++ b/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.cpp
-@@ -0,0 +1,672 @@
+@@ -0,0 +1,686 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "NativeAdrenoUserClient.h"
 +extern "C" volatile uint32_t native_adreno_trace_stage;
@@ -20309,6 +20853,14 @@ index 0000000..7ed8582
 +    reply->iova=request->iova;
 +    return kIOReturnSuccess;
 +}
++bool NativeAdrenoUserClient::heldByJob(uint64_t handle)
++{
++    if(!open_)return false;
++    const Entry *entry=find(handle);
++    return entry && entry->mapped_state && vm_->jobsHolding(entry->mapped)!=0;
++}
++/* Board: the fence of the newest submission that may write an imported object (an IOSurface), by its first physical page. */
++extern "C" void sweet_native_adreno_note_write(uint64_t physical,uint32_t fence);
 +IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
 +{
 +    native_adreno_trace_stage=1;
@@ -20416,6 +20968,12 @@ index 0000000..7ed8582
 +    submitted_=true;
 +    if(!status)status=submit_->submitResources(buffers,commands.buffer_count,
 +        queue_base_+static_cast<uint32_t>(commands.queue),resources,request->resource_count,&fence);
++    if(!status)for(uint32_t i=0;i<request->resource_count;++i) {
++        if(!(resources[i].access&2))continue;
++        const Entry *entry=find(request->resources[i].handle);
++        if(entry && entry->memory.imported() && entry->memory.spanCount())
++            sweet_native_adreno_note_write(entry->memory.spans()[0].physical,fence);
++    }
 +    IODelete(resources,NativeAdrenoSubmitResource,request->resource_count);
 +    if(!status)reply->fence=fence;
 +    return status;
@@ -20754,10 +21312,10 @@ index 0000000..7ed8582
 +}
 diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.h b/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.h
 new file mode 100644
-index 0000000..551ff2b
+index 0000000..5a058b4
 --- /dev/null
 +++ b/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.h
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,117 @@
 +/* SPDX-License-Identifier: MIT */
 +#ifndef NATIVE_ADRENO_USERCLIENT_H
 +#define NATIVE_ADRENO_USERCLIENT_H
@@ -20841,6 +21399,8 @@ index 0000000..551ff2b
 +    /* Unmaps if still mapped, then releases the backing object. A failure at
 +     * either step keeps the entry live and unmapped where possible. */
 +    IOReturn freeBo(const NativeAdrenoAbiBoFree *);
++    /* True while an unfinished job holds the object: freeBo would refuse it. */
++    bool heldByJob(uint64_t handle);
 +    IOReturn submit(const NativeAdrenoAbiSubmit *,NativeAdrenoAbiSubmitReply *,
 +        const NativeAdrenoRingClock *);
 +    IOReturn cpuMap(const NativeAdrenoAbiBoCpuMap *,NativeAdrenoAbiBoCpuMapReply *);
@@ -21373,10 +21933,10 @@ index 0000000..b54610c
 +}
 diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoVm.h b/iokit/Kernel/arm/unixnu/NativeAdrenoVm.h
 new file mode 100644
-index 0000000..2983dcf
+index 0000000..631db60
 --- /dev/null
 +++ b/iokit/Kernel/arm/unixnu/NativeAdrenoVm.h
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,130 @@
 +/* SPDX-License-Identifier: MIT */
 +#ifndef NATIVE_ADRENO_VM_H
 +#define NATIVE_ADRENO_VM_H
@@ -21465,6 +22025,8 @@ index 0000000..2983dcf
 +     * synchronizes by ASID; this is the stronger form the submit path uses before each submission (int-070: on sheng the CP read
 +     * zeros from an IB whose table entry and DRAM were both correct, after the address had been mapped to other pages before). */
 +    IOReturn invalidateTlb();
++    /* Jobs that still hold this mapping (0 when unknown). */
++    unsigned jobsHolding(uint64_t handle) {const Mapping *m=find(handle);return m?m->jobs:0;}
 +    /* Cleans and invalidates the CPU caches over every mapped BO (whole objects; imported ones through their physical pages), so
 +     * no CPU cache line can hold data the GPU should see or hide what it wrote. Lines are physically tagged, so this also reaches
 +     * lines a user mapping of the same pages left behind. int-070 runs it before every submission. */

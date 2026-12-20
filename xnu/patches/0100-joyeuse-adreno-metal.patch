@@ -4280,10 +4280,10 @@ index 0000000..e27c05c
 +#endif
 diff --git a/bsd/dev/sweet_bt.c b/bsd/dev/sweet_bt.c
 new file mode 100644
-index 0000000..4262810
+index 0000000..c768207
 --- /dev/null
 +++ b/bsd/dev/sweet_bt.c
-@@ -0,0 +1,2386 @@
+@@ -0,0 +1,2406 @@
 +/*
 + * joyeuse (SM7125): same SE3 UART, GPIO 38-41 and rails; only the GCC vote register and SMEM differ.
 + *
@@ -4524,6 +4524,7 @@ index 0000000..4262810
 +	uint32_t pin_orig[4];           /* TLMM gpio38-41 ctl words as found */
 +	uint32_t se_orig[3];            /* SE_M_CLK_CFG, SE_S_CLK_CFG, SE_CLK_SEL as found */
 +	uint32_t tx_depth, rx_depth;
++	bool cc_vendor;         /* WCN3991: vendor answers come as Command Complete */
 +	uint8_t rxq[512];
 +	unsigned rxn;
 +	unsigned baud;                  /* UART baud currently programmed by wl_baud() */
@@ -5139,8 +5140,12 @@ index 0000000..4262810
 +	uint32_t c0 = cfg[0] | (cfg[1] << 10), c1 = cfg[2] | (cfg[3] << 10);
 +	wl_wr(wl.se, SE_TX_PACKING0, c0);
 +	wl_wr(wl.se, SE_TX_PACKING1, c1);
-+	wl_wr(wl.se, SE_RX_PACKING0, c0);
-+	wl_wr(wl.se, SE_RX_PACKING1, c1);
++	/*
++	 * RX: one byte per FIFO word (Linux: rx_bytes_pw = 1). With four, the last 1..3 bytes of an answer
++	 * stay in the packer until the RX stale timeout, which never fires on joyeuse (boot v27f).
++	 */
++	wl_wr(wl.se, SE_RX_PACKING0, (7u << 1) | 1u);
++	wl_wr(wl.se, SE_RX_PACKING1, 0);
 +	wl_wr(wl.se, SE_BYTE_GRAN, 0);
 +}
 +
@@ -5191,7 +5196,7 @@ index 0000000..4262810
 +	wl_wr(wl.se, SE_DMA_MODE_EN, wl_rd(wl.se, SE_DMA_MODE_EN) & ~1u);
 +	wl_packing();
 +	wl_wr(wl.se, SE_RX_WM, 2);
-+	wl_wr(wl.se, SE_RX_RFR_WM, wl.rx_depth - 2);
++	wl_wr(wl.se, SE_RX_RFR_WM, wl.rx_depth - 4);
 +	wl_wr(wl.se, SE_UART_RX_STALE, 160);          /* DEFAULT_BITS_PER_CHAR * STALE_TIMEOUT */
 +	wl_wr(wl.se, SE_UART_TX_WORD_LEN, 8);
 +	wl_wr(wl.se, SE_UART_RX_WORD_LEN, 8);
@@ -5312,9 +5317,7 @@ index 0000000..4262810
 +	if (!words) {
 +		return;
 +	}
-+	uint32_t bytes = 4 * (words - 1);
-+	uint32_t lastv = (st >> 28) & 7;
-+	bytes += ((st >> 31) && lastv) ? lastv : 4;
++	uint32_t bytes = words;                 /* wl_packing(): one byte per word */
 +	wl.xs_bytes += bytes;
 +	if (bytes > wl.xs_maxburst) {
 +		wl.xs_maxburst = bytes;
@@ -5326,12 +5329,10 @@ index 0000000..4262810
 +	unsigned nraw = 0, total = bytes;
 +	for (uint32_t w = 0; w < words; w++) {
 +		uint32_t v = wl_rd(wl.se, SE_RX_FIFO);
-+		for (unsigned k = 0; k < 4 && bytes; k++, bytes--) {
-+			if (nraw < sizeof(raw)) {
-+				raw[nraw++] = (uint8_t)(v >> (8 * k));
-+			}
-+			wl_rx_feed((uint8_t)(v >> (8 * k)));
++		if (nraw < sizeof(raw)) {
++			raw[nraw++] = (uint8_t)v;
 +		}
++		wl_rx_feed((uint8_t)v);
 +	}
 +	if (wl.raw_budget) {
 +		/* every RX batch as it came off the wire (IBS bytes included), until the budget is used up */
@@ -5711,7 +5712,11 @@ index 0000000..4262810
 +	}
 +	wl_print_hex(label, rsp, rlen);
 +	/* rsp: evt, len, edl.cresp, edl.rtype, product_id le32, patch_ver le16, rom_ver le16, soc_id le32 */
-+	if (rsp[0] != 0xff || rlen < 16 || rsp[2] != QCA_EDL_CMD_REQ_RES_EVT || rsp[3] != QCA_EDL_APP_VER_RES_EVT) {
++	if (rsp[0] == 0x0e && rlen >= 20 && rsp[5] == QCA_EDL_CMD_REQ_RES_EVT && rsp[6] == QCA_EDL_PATCH_VER_REQ_CMD) {
++		/* btqca.c, soc_type >= QCA_WCN3991: {ncmd, opcode, cresp, rtype, length, version} */
++		wl.cc_vendor = true;
++		memmove(rsp + 4, rsp + 8, 12);
++	} else if (rsp[0] != 0xff || rlen < 16 || rsp[2] != QCA_EDL_CMD_REQ_RES_EVT || rsp[3] != QCA_EDL_APP_VER_RES_EVT) {
 +		printf("SWEET BT: QCA %s: not a version response\n", label);
 +		return false;
 +	}
@@ -5914,9 +5919,9 @@ index 0000000..4262810
 +		uint8_t *t = fw + s->idx17 + 12;
 +		uint8_t old0 = t[0], old1 = t[1], old2 = t[2];
 +		t[0] = wl.bt_ibs ? (t[0] | 0x80) : (t[0] & ~0x80);
-+		t[2] = (uint8_t)baud_code;
-+		printf("SWEET BT: BT fw NVM: HCI tag: data[0] %#04x -> %#04x (IBS %s), data[1] %#04x kept, "
-+		    "data[2] (baud) %#04x -> %#04x\n", old0, t[0], wl.bt_ibs ? "on" : "off", old1, old2, t[2]);
++		t[wl.cc_vendor ? 1 : 2] = (uint8_t)baud_code;
++		printf("SWEET BT: BT fw NVM: HCI tag: data[0] %#04x -> %#04x (IBS %s), data[1] %#04x -> %#04x, "
++		    "data[2] %#04x -> %#04x\n", old0, t[0], wl.bt_ibs ? "on" : "off", old1, t[1], old2, t[2]);
 +	} else {
 +		printf("SWEET BT: BT fw NVM: no HCI tag 17, baud not patched\n");
 +	}
@@ -5968,12 +5973,15 @@ index 0000000..4262810
 +			goto fail;
 +		}
 +		if (m == 0 || m == 2) {
-+			if (wl_hci_wait(QCA_EDL_PATCH_CMD_OPCODE, WL_EVT_VSE, rsp, &rlen, last ? 10000 : 2000)) {
++			if (wl_hci_wait(QCA_EDL_PATCH_CMD_OPCODE, wl.cc_vendor ? WL_EVT_CC : WL_EVT_VSE, rsp, &rlen,
++			    last ? 10000 : 2000)) {
 +				printf("SWEET BT: BT fw %s: segment %u/%u: no vendor event\n", what, seg + 1, total);
 +				goto fail;
 +			}
-+			if (rlen < 5 || rsp[2] != QCA_EDL_CMD_REQ_RES_EVT || rsp[3] != QCA_EDL_TVL_DNLD_RES_EVT ||
-+			    rsp[4] != 0) {
++			if (wl.cc_vendor ? (rsp[0] != 0x0e || rlen < 7 || rsp[5] != QCA_EDL_CMD_REQ_RES_EVT ||
++			    rsp[6] != QCA_EDL_PATCH_TLV_REQ_CMD) :
++			    (rlen < 5 || rsp[2] != QCA_EDL_CMD_REQ_RES_EVT || rsp[3] != QCA_EDL_TVL_DNLD_RES_EVT ||
++			    rsp[4] != 0)) {
 +				printf("SWEET BT: BT fw %s: segment %u/%u: TLV with invalid response or error status\n",
 +				    what, seg + 1, total);
 +				wl_print_hex("segment vendor event", rsp, rlen);
@@ -6126,7 +6134,8 @@ index 0000000..4262810
 +		printf("SWEET BT: BT fw: sweetbtbaud=%u has no QCA code or no exact S3 rate: no download\n", wl.bt_baud);
 +		return false;
 +	}
-+	if (!wl_qca_fw_load(pname, WL_BT_FW_PATCH, &pbuf, &plen) || !wl_qca_fw_load(nname, WL_BT_FW_NVM, &nbuf, &nlen)) {
++	if (!wl_qca_fw_load(pname, v->rom == 0x21 ? WL_BT_FW_PATCH : pname, &pbuf, &plen) ||
++	    !wl_qca_fw_load(nname, v->rom == 0x21 ? WL_BT_FW_NVM : nname, &nbuf, &nlen)) {
 +		printf("SWEET BT: BT fw: firmware files not available: no download\n");
 +		goto out;
 +	}
@@ -6161,6 +6170,11 @@ index 0000000..4262810
 +			wl_ibs_service();
 +			wl_sleep(10);
 +		}
++	}
++	if (wl.cc_vendor) {
++		static const uint8_t nolog[2] = { 0x14, 0x00 };         /* QCA_DISABLE_LOGGING_SUB_OP */
++		err = wl_hci_cmd(0xfc17, nolog, 2, rsp, &rlen, 1000);
++		printf("SWEET BT: BT fw: controller logging off: %s\n", err ? "no event" : "acknowledged");
 +	}
 +	err = wl_bt_post_nvm_reset(rsp, &rlen);
 +	if (err) {
@@ -6266,8 +6280,10 @@ index 0000000..4262810
 +		printf("SWEET BT: BD_ADDR already matches\n");
 +		return;
 +	}
++	bool lsb = false;
++again:
 +	for (unsigned i = 0; i < 6; i++) {
-+		par[i] = want[i];	/* boot 0137: LSB first came back byte-reversed */
++		par[i] = want[lsb ? 5 - i : i];	/* boot 0137 (WCN3990): LSB first came back byte-reversed */
 +	}
 +	err = wl_hci_cmd(QCA_EDL_WRITE_BD_ADDR_OPCODE, par, 6, rsp, &rlen, 1000);
 +	if (err) {
@@ -6287,6 +6303,11 @@ index 0000000..4262810
 +			    cur[0], cur[1], cur[2], cur[3], cur[4], cur[5]);
 +			(void)wl_hci_cmd(0x0c03, NULL, 0, rsp, &rlen, 3000);
 +		}
++	}
++	if (!lsb) {
++		lsb = true;
++		printf("SWEET BT: BD_ADDR: trying the other byte order\n");
++		goto again;
 +	}
 +	printf("SWEET BT: BD_ADDR MISMATCH after 0xfc14: userland will see %02x:%02x:%02x:%02x:%02x:%02x from the ADT "
 +	    "but the controller reports another; set BT_DEVICE_ADDRESS accordingly\n", want[0], want[1], want[2],
@@ -6430,9 +6451,8 @@ index 0000000..4262810
 +/*
 + * The RX loop, forever on the stage thread. Polled, not interrupt driven (no GENI IRQ plumbing in
 + * this tree): hardware flow control keeps it lossless. The FIFO holds rx_depth words; RFR drops at
-+ * rx_depth - 2 words, so after the poll that last drained the FIFO the controller can send
-+ * (rx_depth - 2) * 4 bytes before it is held off: about 190 us at 3 Mbaud (10 bits per byte) for
-+ * a 16-word FIFO. While traffic flows the loop therefore polls every ~30 us; after 200 empty
++ * rx_depth - 4 words of one byte each, about 40 us at 3 Mbaud for a 16-word FIFO; from there RFR
++ * holds the controller off until the next poll. While traffic flows the loop therefore polls every ~30 us; after 200 empty
 + * polls it sleeps 300 us per round (first byte of a burst waits at most that, and the FIFO plus
 + * RFR absorb it), 2 ms when no client is connected. The ring (64 KiB) only absorbs a slow
 + * userland. A line "SWEET BT: UART RX ..." every 10 s shows the measured maximum FIFO fill

@@ -1,3 +1,16 @@
+diff --git a/phone/wifi/pdmapper.c b/phone/wifi/pdmapper.c
+index e1d6f05..2cdd1a4 100644
+--- a/phone/wifi/pdmapper.c
++++ b/phone/wifi/pdmapper.c
+@@ -15,6 +15,8 @@
+ 
+ static const struct { const char *service, *domain; uint32_t instance; } db[] = {
+ 	{ "tms/servreg", "msm/modem/root_pd", 180 },
++	/* joyeuse's modemr.jsn has it: without it the modem takes PD restart for disabled and never starts wlan_pd */
++	{ "tms/pdr_enabled", "msm/modem/root_pd", 180 },
+ 	{ "gps/gps_service", "msm/modem/root_pd", 180 },
+ 	{ "kernel/elf_loader", "msm/modem/wlan_pd", 180 },
+ 	{ "tms/servreg", "msm/modem/wlan_pd", 180 },
 diff --git a/phone/wifi/smem.h b/phone/wifi/smem.h
 index e711f43..1288516 100644
 --- a/phone/wifi/smem.h
@@ -11,6 +24,29 @@ index e711f43..1288516 100644
  #define SMEM_SIZE	0x200000ull
  #define SMEM_HOST_APPS	0
  #define SMEM_HOST_MODEM	1
+diff --git a/phone/wifi/tftp.c b/phone/wifi/tftp.c
+index 16ef3e9..bafd337 100644
+--- a/phone/wifi/tftp.c
++++ b/phone/wifi/tftp.c
+@@ -15,7 +15,6 @@
+ #include "link.h"
+ #include "tftp.h"
+ 
+-#define RO_PREFIX	"/readonly/firmware/image/"
+ #define RW_PREFIX	"/readwrite/"
+ #define FW_DIR		"/var/local/fw/modem"
+ #define RW_DIR		"/var/local/fw/rw"
+@@ -98,8 +97,8 @@ static void send_window(int i, uint32_t acked)
+ static int open_path(const char *path, int write)
+ {
+ 	char p[256];
+-	if (!strncmp(path, RO_PREFIX, strlen(RO_PREFIX))) {
+-		const char *rest = path + strlen(RO_PREFIX);
++	if (!strncmp(path, "/readonly/", 10)) {		/* firmware/image/, vendor/firmware/, vendor/firmware_mnt/image/ */
++		const char *rest = path + 10;
+ 		const char *base = strrchr(rest, '/');
+ 		snprintf(p, sizeof(p), FW_DIR "/%s", base ? base + 1 : rest);
+ 		for (char *c = p + strlen(FW_DIR) + 1; *c; c++)
 diff --git a/phone/wifi/wland.c b/phone/wifi/wland.c
 index 686f245..952f855 100644
 --- a/phone/wifi/wland.c

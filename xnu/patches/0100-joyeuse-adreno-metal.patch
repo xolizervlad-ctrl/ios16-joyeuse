@@ -6692,10 +6692,10 @@ index 0000000..c768207
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/bsd/dev/sweet_bt_hci.c b/bsd/dev/sweet_bt_hci.c
 new file mode 100644
-index 0000000..f1310e6
+index 0000000..cd62a24
 --- /dev/null
 +++ b/bsd/dev/sweet_bt_hci.c
-@@ -0,0 +1,761 @@
+@@ -0,0 +1,789 @@
 +/*
 + * Bluetooth HCI transport for iOS userland. From Bergamota (ry-diffusion, Poco F1; beryllium_bt_hci.c,
 + * patches 0136 + 0239; that repository has no license file), used on sweet by bsd/dev/sweet_bt.c.
@@ -6994,7 +6994,24 @@ index 0000000..f1310e6
 +		}
 +	}
 +	if (i == sizeof(bt_local_cmds) / sizeof(bt_local_cmds[0])) {
-+		return false;
++		if (op < 0x2035 || op > 0x204a) {
++			return false;
++		}
++		/*
++		 * LE extended/periodic advertising and scanning: one such command would make the controller refuse the
++		 * legacy ones. Unknown HCI Command, as the WCN3990 answers; bt_hci_compat() takes it from there.
++		 */
++		ev[0] = 4;
++		ev[1] = 0x0e;
++		ev[2] = 4;
++		ev[3] = 1;
++		ev[4] = cmd[1];
++		ev[5] = cmd[2];
++		ev[6] = 0x01;
++		bt.compat_local++;
++		printf("SWEET BT: compat: LE extended opcode %#06x kept from the controller (%u so far)\n", op, bt.compat_local);
++		bt_hci_rx_packet(ev, sizeof(ev));
++		return true;
 +	}
 +	ev[0] = 4;
 +	ev[1] = 0x0e;                   /* Command Complete */
@@ -7028,7 +7045,18 @@ index 0000000..f1310e6
 +		return len;
 +	}
 +	if (st == 0) {
++		if (bt.compat && p[1] == 0x0e && op == 0x2003 && len >= 7 + 8) {
++			/* LE features: hide extended (12) and periodic (13) advertising and PAST (24, 25) */
++			printf("SWEET BT: compat: LE features %02x %02x %02x %02x, extended/periodic advertising hidden\n",
++			    p[7], p[8], p[9], p[10]);
++			p[8] &= (uint8_t)~0x30u;
++			p[10] &= (uint8_t)~0x03u;
++		}
 +		if (bt.compat && p[1] == 0x0e && op == 0x1002 && len >= 7 + 64) {
++			/* ... and their commands: octet 36 bits 2-7, 37, 38 */
++			p[7 + 36] &= 0x03;
++			p[7 + 37] = 0;
++			p[7 + 38] = 0;
 +			/* Read Local Supported Commands: list the commands answered by bt_hci_local_answer */
 +			for (unsigned i = 0; i < sizeof(bt_local_cmds) / sizeof(bt_local_cmds[0]); i++) {
 +				uint8_t *b = &p[7 + bt_local_cmds[i].octet];
@@ -7086,7 +7114,7 @@ index 0000000..f1310e6
 +			p[7 + i] = 0;
 +		}
 +		bt.compat_fixed++;
-+		printf("SWEET BT: compat: opcode %#06x (OGF %#x OCF %#05x) status %#04x from the controller, answered as success "
++		if (bt.compat_fixed <= 64) printf("SWEET BT: compat: opcode %#06x (OGF %#x OCF %#05x) status %#04x from the controller, answered as success "
 +		    "with %u parameter bytes (first %#04x) (%u so far)\n", op, op >> 10, op & 0x3ff, st, BT_COMPAT_PAD, p0,
 +		    bt.compat_fixed);
 +		return 7 + BT_COMPAT_PAD;
